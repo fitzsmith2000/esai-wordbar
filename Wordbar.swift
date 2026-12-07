@@ -475,6 +475,48 @@ private enum LearnerDefaults {
     }
 }
 
+private enum ReleaseNotes {
+    struct Release: Equatable {
+        var version: String
+        var lines: [String]
+    }
+
+    static func parse(_ markdown: String) -> [Release] {
+        var releases: [Release] = []
+        var version: String?
+        var lines: [String] = []
+        func flush() {
+            if let version, !lines.isEmpty {
+                releases.append(Release(version: version, lines: lines))
+            }
+            version = nil
+            lines = []
+        }
+        for raw in markdown.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("## ") {
+                flush()
+                version = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("- ") {
+                lines.append(String(line.dropFirst(2)))
+            }
+        }
+        flush()
+        return releases
+    }
+
+    static func bundled() -> [Release] {
+        guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parse(text)
+    }
+
+    static func shouldPrompt(current: String, seen: String?, releases: [Release]) -> Bool {
+        guard !current.isEmpty, seen != current else { return false }
+        return releases.contains { $0.version == current }
+    }
+}
+
 private enum BookOrderMode: String, Codable, Hashable {
     case source
     case shuffle
@@ -970,6 +1012,9 @@ private enum LearningExport {
     private let speech = NSSpeechSynthesizer()
     private let storage: URL
     private let defaults: UserDefaults
+    let appVersion: String
+    let releaseNotes: [ReleaseNotes.Release]
+    @Published var showWhatsNew: Bool
     var onGrade: ((Int) -> Void)?
 
     static var defaultStorage: URL {
@@ -984,6 +1029,10 @@ private enum LearningExport {
     init(storage: URL, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.storage = storage
+        let notes = ReleaseNotes.bundled()
+        releaseNotes = notes
+        appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        showWhatsNew = ReleaseNotes.shouldPrompt(current: appVersion, seen: defaults.string(forKey: "seenChangelogVersion"), releases: notes)
         atlas = Bundle.main.url(forResource: "word-atlas", withExtension: "json")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode([WordEntry].self, from: $0) } ?? []
@@ -1250,6 +1299,15 @@ private enum LearningExport {
     }
 
     func refreshDay() { rebuildQueue() }
+
+    func dismissWhatsNew() {
+        defaults.set(appVersion, forKey: "seenChangelogVersion")
+        showWhatsNew = false
+    }
+
+    var whatsNewLines: [String] {
+        releaseNotes.first { $0.version == appVersion }?.lines ?? []
+    }
 
     func orderMode(for bookID: String) -> BookOrderMode {
         if let raw = bookOrderModes[bookID], let mode = BookOrderMode(rawValue: raw) { return mode }
@@ -2181,10 +2239,14 @@ struct WordPanel: View {
             if model.page == "settings" {
                 settingsTabs.padding(.horizontal, 17).padding(.top, 12).padding(.bottom, 4)
             }
+            if model.showWhatsNew && !model.whatsNewLines.isEmpty {
+                whatsNewBanner.padding(.horizontal, 17).padding(.top, 10)
+            }
             ScrollView {
                 Group {
                     if model.page == "study" { study }
                     else if model.page == "search" { search }
+                    else if model.page == "changelog" { changelogPage }
                     else { settingsContent }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2251,6 +2313,13 @@ struct WordPanel: View {
                         }
                         .buttonStyle(.plain).help("选择词书")
                     }
+                } else if model.page == "changelog" {
+                    Button { model.page = "settings" } label: {
+                        Label("返回", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    Text("更新日志").font(.title3.weight(.semibold))
+                    Spacer()
                 } else {
                     Button { model.page = "study" } label: {
                         Label("返回", systemImage: "chevron.left")
@@ -2922,6 +2991,44 @@ struct WordPanel: View {
     private var generalSettings: some View {
         VStack(alignment: .leading, spacing: 18) {
             UpdateControls(service: model.updates)
+            Button("更新日志") { model.page = "changelog" }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var whatsNewBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("本版更新 \(model.appVersion)").font(.callout.weight(.semibold))
+                Spacer()
+                Button("知道了") { model.dismissWhatsNew() }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+            ForEach(Array(model.whatsNewLines.prefix(3).enumerated()), id: \.offset) { _, line in
+                Text("· \(line)").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("查看更新日志") {
+                model.dismissWhatsNew()
+                model.page = "changelog"
+            }
+            .buttonStyle(.plain).font(.caption).foregroundStyle(accent)
+        }
+        .padding(12).wordCard(raised: false)
+    }
+
+    private var changelogPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if model.releaseNotes.isEmpty {
+                Text("还没有更新说明。").foregroundStyle(.secondary)
+            }
+            ForEach(Array(model.releaseNotes.enumerated()), id: \.offset) { _, release in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(release.version).font(.headline)
+                    ForEach(Array(release.lines.enumerated()), id: \.offset) { _, line in
+                        Text("· \(line)").font(.callout)
+                    }
+                }
+            }
         }
     }
 
@@ -3565,6 +3672,7 @@ private enum StatusItemLayoutTests {
         guard ordering() else { return false }
         guard exportFixture() else { return false }
         guard queueStability() else { return false }
+        guard changelog() else { return false }
         guard modelFlow() else { return false }
         return true
     }
@@ -3774,6 +3882,39 @@ private enum StatusItemLayoutTests {
         guard model.queue.map(\.id) == Array(sourceRest.prefix(model.dailyGoal - 1)).map(\.id) else { return fail("source mode ignored the book order") }
         model.refreshDay()
         guard model.current?.id == sourceRest.first?.id else { return fail("source order unstable after the switch") }
+        return true
+    }
+
+    private static func changelog() -> Bool {
+        guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
+              let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
+        let releases = ReleaseNotes.parse(text)
+        guard releases.first?.version == "0.9.6" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.5" }),
+              releases.contains(where: { $0.version == "0.8.0" }),
+              releases.contains(where: { $0.version == "0.1.1" }) else { return fail("changelog history") }
+        let versions = releases.map { $0.version.split(separator: ".").compactMap { Int($0) } }
+        for pair in zip(versions, versions.dropFirst()) where pair.0.lexicographicallyPrecedes(pair.1) {
+            return fail("changelog not newest first")
+        }
+        let current = releases[0].lines.joined()
+        guard current.contains("打乱"), current.contains("导出"), current.contains("更新日志"),
+              current.contains("⌃⇧") else { return fail("0.9.6 notes") }
+        guard ReleaseNotes.shouldPrompt(current: "0.9.6", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.6", seen: "0.9.5", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.6", seen: "0.9.6", releases: releases) == false,
+              ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
+        let name = "esai-wordbar-notes-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("notes defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: defaults)
+        guard model.appVersion == "0.9.6", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("导出") }) else { return fail("first launch prompt") }
+        model.dismissWhatsNew()
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.6" else { return fail("dismiss prompt") }
+        let again = WordModel(storage: folder, defaults: defaults)
+        guard again.showWhatsNew == false else { return fail("prompt shown twice") }
         return true
     }
 
