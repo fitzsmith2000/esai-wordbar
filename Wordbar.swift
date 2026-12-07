@@ -475,9 +475,46 @@ private enum LearnerDefaults {
     }
 }
 
-/// 每本词书一份稳定顺序：先按散列分成小段，段内级别从易到难，段与段之间不再按字母排。
-/// 顺序只取决于词书 id 和单词 id，学会一个词不会把后面的新词重新洗牌。
+private enum BookOrderMode: String, Codable, Hashable {
+    case source
+    case shuffle
+
+    var title: String {
+        switch self {
+        case .source: return "按词书顺序"
+        case .shuffle: return "打乱顺序"
+        }
+    }
+}
+
+/// 出新词的顺序。打乱只用词书 id 和单词 id，所以每次 rebuildQueue、以及学会一个词，都不会把后面的新词重新洗牌。
 private enum NewWordOrder {
+    /// 至少这么多词，并且相邻词头有这么大比例已经按 A→Z 排，才把默认出词改成打乱。
+    static let alphabeticalMinimumCount = 8
+    static let alphabeticalPairFraction = 0.9
+
+    static func isEffectivelyAlphabetical(_ words: [WordEntry]) -> Bool {
+        guard words.count >= alphabeticalMinimumCount else { return false }
+        let heads = words.map { $0.w.lowercased() }
+        var ascending = 0
+        for index in 1..<heads.count where heads[index - 1] <= heads[index] {
+            ascending += 1
+        }
+        return Double(ascending) / Double(heads.count - 1) >= alphabeticalPairFraction
+    }
+
+    static func defaultMode(for words: [WordEntry]) -> BookOrderMode {
+        isEffectivelyAlphabetical(words) ? .shuffle : .source
+    }
+
+    /// `words` 必须已经是词书原顺序。按词书顺序时原样返回；打乱时用稳定散列。
+    static func sequence(_ words: [WordEntry], bookID: String, mode: BookOrderMode) -> [WordEntry] {
+        switch mode {
+        case .source: return words
+        case .shuffle: return ordered(words, bookID: bookID)
+        }
+    }
+
     struct SortKey: Comparable {
         var slice: UInt64
         var level: Int
@@ -872,6 +909,7 @@ private enum LearningExport {
     @Published var page = "study"
     @Published var importMessage = ""
     @Published var exportMessage = ""
+    @Published private(set) var bookOrderModes: [String: String] = [:]
     @Published var downloadBookID: String?
     @Published var downloadMessage = ""
     @Published var downloadDictionaryID: String?
@@ -968,6 +1006,9 @@ private enum LearningExport {
             .flatMap { try? JSONDecoder().decode([String: ReviewState].self, from: $0) } ?? [:]
         customBooks = (try? Data(contentsOf: storage.appendingPathComponent("custom-books.json")))
             .flatMap { try? JSONDecoder().decode([CustomBook].self, from: $0) } ?? []
+        if let stored = defaults.dictionary(forKey: "bookOrderModes") {
+            bookOrderModes = stored.compactMapValues { $0 as? String }
+        }
         let personalCollins = storage.appendingPathComponent("dictionaries/collins.sqlite")
         if storage == WordModel.defaultStorage,
            !FileManager.default.fileExists(atPath: personalCollins.path),
@@ -1210,6 +1251,20 @@ private enum LearningExport {
 
     func refreshDay() { rebuildQueue() }
 
+    func orderMode(for bookID: String) -> BookOrderMode {
+        if let raw = bookOrderModes[bookID], let mode = BookOrderMode(rawValue: raw) { return mode }
+        return NewWordOrder.defaultMode(for: words(for: bookID))
+    }
+
+    func setOrderMode(_ mode: BookOrderMode, for bookID: String) {
+        guard orderMode(for: bookID) != mode else { return }
+        bookOrderModes[bookID] = mode.rawValue
+        defaults.set(bookOrderModes, forKey: "bookOrderModes")
+        guard selectedBookID == bookID else { return }
+        queueIndex = 0
+        rebuildQueue()
+    }
+
     private func rebuildQueue() {
         let candidates = words(for: selectedBookID)
         learnedToday = candidates.reduce(0) { count, word in
@@ -1220,7 +1275,8 @@ private enum LearningExport {
         let due = candidates.filter { reviews[$0.id].map { $0.due <= .now } ?? false }
             .sorted { (reviews[$0.id]?.due ?? .distantFuture) < (reviews[$1.id]?.due ?? .distantFuture) }
         let unseen = candidates.filter { reviews[$0.id] == nil }
-        let new = Array(NewWordOrder.ordered(unseen, bookID: selectedBookID).prefix(max(0, dailyGoal - learnedToday)))
+        let orderedNew = NewWordOrder.sequence(unseen, bookID: selectedBookID, mode: orderMode(for: selectedBookID))
+        let new = Array(orderedNew.prefix(max(0, dailyGoal - learnedToday)))
         queue = due + new
         queueIndex = min(queueIndex, max(0, queue.count - 1))
         revealed = false
@@ -1622,7 +1678,8 @@ private enum LearningExport {
         let duePairs = learned
             .filter { $0.1.due <= now }
             .sorted { $0.1.due < $1.1.due }
-        let upcoming = Array(NewWordOrder.ordered(bookWords.filter { reviews[$0.id] == nil }, bookID: selectedBookID)
+        let unseen = bookWords.filter { reviews[$0.id] == nil }
+        let upcoming = Array(NewWordOrder.sequence(unseen, bookID: selectedBookID, mode: orderMode(for: selectedBookID))
             .prefix(LearningExport.upcomingLimit))
         func counts(_ quality: Int) -> Int {
             learned.filter { LearningExport.latestGrade(grades: $0.1.grades, interval: $0.1.interval) == quality }.count
@@ -2448,7 +2505,7 @@ struct WordPanel: View {
                 ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
                     bookRow(book)
                 }
-                Text("按雅思学习场景筛选自 Word Atlas；不是雅思官方词表。")
+                Text("按雅思学习场景筛选自 Word Atlas；不是雅思官方词表。词书若按级别或话题排列，新词就按这个顺序；整本按字母排的才会自动打乱。每本词书右侧可以改，不改变已有的复习记录。")
                     .font(.caption).foregroundStyle(.secondary)
                 let personal = model.books.filter { !["core", "reading", "listening", "speaking"].contains($0.id) }
                 if !personal.isEmpty {
@@ -2619,25 +2676,39 @@ struct WordPanel: View {
     }
 
     private func bookRow(_ book: (id: String, title: String, detail: String, count: Int)) -> some View {
-        Button {
-            if model.selectedBookID != book.id { model.selectBook(book.id) }
-            model.page = "study"
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
-                    .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(book.title).font(.callout.weight(.semibold))
-                    Text(book.detail).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if model.selectedBookID != book.id { model.selectBook(book.id) }
+                model.page = "study"
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
+                        .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(book.title).font(.callout.weight(.semibold))
+                        Text(book.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(model.selectedBookID == book.id ? "使用中" : "\(book.count) 词")
+                        .font(.caption).foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
                 }
-                Spacer()
-                Text(model.selectedBookID == book.id ? "使用中" : "\(book.count) 词")
-                    .font(.caption).foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
             }
-            .padding(11).wordCard(raised: model.selectedBookID == book.id)
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
-                model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
-        }.buttonStyle(.plain)
+            .buttonStyle(.plain)
+            Picker("出词顺序", selection: Binding(
+                get: { model.orderMode(for: book.id) },
+                set: { model.setOrderMode($0, for: book.id) }
+            )) {
+                Text("按词书顺序").tag(BookOrderMode.source)
+                Text("打乱顺序").tag(BookOrderMode.shuffle)
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel("\(book.title)的出词顺序")
+        }
+        .padding(11).wordCard(raised: model.selectedBookID == book.id)
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+            model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
     }
 
     private var settingsTabs: some View {
@@ -2807,7 +2878,7 @@ struct WordPanel: View {
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .wordCard(raised: false)
-            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。新词按这本词书固定打乱，有级别时同一小段里会先易后难，不会从字母 a 一直排下去。已经记过的词仍按原来的复习时间回来。")
+            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。新词默认沿用词书原来的顺序。整本按字母排列时才会自动打乱，避免新词全是 a 开头；可在「设置 → 词书」里改回。已经记过的词仍按原来的复习时间回来。")
                 .font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 10) {
                 Text("带给 AI 辅导").font(.headline)
@@ -3493,6 +3564,7 @@ private enum StatusItemLayoutTests {
         guard defaultsAndHotKeys() else { return false }
         guard ordering() else { return false }
         guard exportFixture() else { return false }
+        guard queueStability() else { return false }
         guard modelFlow() else { return false }
         return true
     }
@@ -3560,6 +3632,20 @@ private enum StatusItemLayoutTests {
     }
 
     private static func ordering() -> Bool {
+        let alphaWords = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract"].map { entry($0) }
+        guard NewWordOrder.isEffectivelyAlphabetical(alphaWords) else { return fail("A–Z list not detected") }
+        guard NewWordOrder.defaultMode(for: alphaWords) == .shuffle else { return fail("A–Z list should shuffle") }
+        let tooShort = Array(alphaWords.prefix(7))
+        guard NewWordOrder.isEffectivelyAlphabetical(tooShort) == false else { return fail("short list should stay in source order") }
+        let longAlpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        var almost = longAlpha
+        almost.swapAt(8, 9)
+        guard NewWordOrder.isEffectivelyAlphabetical(almost) else { return fail("one inversion should still count as alphabetical") }
+        let curated = ["zebra", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht"].map { entry($0) }
+        guard NewWordOrder.isEffectivelyAlphabetical(curated) == false else { return fail("curated list looked alphabetical") }
+        guard NewWordOrder.defaultMode(for: curated) == .source else { return fail("curated list should keep source order") }
+        guard NewWordOrder.sequence(curated, bookID: "curated", mode: .source).map(\.id) == curated.map(\.id) else { return fail("source mode reordered") }
         let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
             "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
         let ordered = NewWordOrder.ordered(alpha, bookID: "popular.cet4")
@@ -3638,6 +3724,59 @@ private enum StatusItemLayoutTests {
         return true
     }
 
+    private static func queueStability() -> Bool {
+        let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        let curated = ["zebra", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht", "kite", "nest",
+            "wolf", "igloo", "panda", "umbrella", "xylophone", "frog"].map { entry($0, cefr: "B1") }
+        let name = "esai-wordbar-order-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("order defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("esai-wordbar-order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let books = [
+                CustomBook(id: "alpha.cet", title: "字母表", words: alpha),
+                CustomBook(id: "curated.level", title: "自定级别", words: curated)
+            ]
+            try JSONEncoder().encode(books).write(to: folder.appendingPathComponent("custom-books.json"))
+        } catch {
+            return fail("write books \(error)")
+        }
+        let model = WordModel(storage: folder, defaults: defaults)
+        model.selectBook("curated.level", persistSelection: false)
+        guard model.orderMode(for: "curated.level") == .source else { return fail("curated book shuffled by default") }
+        guard model.queue.map(\.id) == Array(curated.prefix(model.dailyGoal)).map(\.id) else { return fail("curated queue left source order") }
+        let curatedHead = model.current?.id
+        model.refreshDay()
+        guard model.current?.id == curatedHead else { return fail("source order changed across rebuildQueue") }
+
+        model.selectBook("alpha.cet", persistSelection: false)
+        guard model.orderMode(for: "alpha.cet") == .shuffle else { return fail("alphabetical book kept source order") }
+        let shuffled = NewWordOrder.sequence(alpha, bookID: "alpha.cet", mode: .shuffle)
+        guard model.queue.map(\.id) == Array(shuffled.prefix(model.dailyGoal)).map(\.id) else { return fail("shuffle queue mismatch") }
+        guard model.queue.map(\.id) != Array(alpha.prefix(model.dailyGoal)).map(\.id) else { return fail("alphabetical queue was not shuffled") }
+        guard model.queue.count >= 2, let first = model.current?.id, let second = model.queue.dropFirst().first?.id else { return fail("shuffle queue too short") }
+        model.refreshDay()
+        model.refreshDay()
+        guard model.current?.id == first, model.queue.dropFirst().first?.id == second else { return fail("shuffled next word changed across rebuildQueue") }
+        model.grade(2)
+        guard model.review(forWordID: first)?.seen == 1 else { return fail("grade did not save") }
+        guard model.current?.id == second else { return fail("grading reshuffled which new word comes next") }
+        model.refreshDay()
+        guard model.current?.id == second else { return fail("next new word changed after another rebuildQueue") }
+        model.setOrderMode(.source, for: "alpha.cet")
+        guard model.orderMode(for: "alpha.cet") == .source else { return fail("mode did not switch") }
+        guard model.review(forWordID: first)?.seen == 1 else { return fail("switching order dropped review progress") }
+        guard model.queue.contains(where: { $0.id == first }) == false else { return fail("graded word returned as new") }
+        let sourceRest = alpha.filter { $0.id != first }
+        guard model.queue.map(\.id) == Array(sourceRest.prefix(model.dailyGoal - 1)).map(\.id) else { return fail("source mode ignored the book order") }
+        model.refreshDay()
+        guard model.current?.id == sourceRest.first?.id else { return fail("source order unstable after the switch") }
+        return true
+    }
+
     private static func jsonObject(in markdown: String) -> [String: Any]? {
         guard let start = markdown.range(of: "```json\n") else { return nil }
         let rest = markdown[start.upperBound...]
@@ -3656,7 +3795,13 @@ private enum StatusItemLayoutTests {
         model.selectBook("core", persistSelection: false)
         let book = model.words(for: "core")
         let ordered = NewWordOrder.ordered(book, bookID: "core")
-        guard model.queue.map(\.id) == Array(ordered.prefix(model.dailyGoal)).map(\.id) else { return fail("queue is not the stable order") }
+        guard NewWordOrder.isEffectivelyAlphabetical(book) == false else { return fail("core looked alphabetical") }
+        guard model.orderMode(for: "core") == .source else { return fail("core should keep source order") }
+        guard model.queue.map(\.id) == Array(book.prefix(model.dailyGoal)).map(\.id) else { return fail("core queue is not source order") }
+        let firstNew = model.current?.id
+        model.refreshDay()
+        guard model.current?.id == firstNew,
+              model.queue.map(\.id) == Array(book.prefix(model.dailyGoal)).map(\.id) else { return fail("rebuild reshuffled the next new word") }
         let alphabetical = book.sorted { $0.w.localizedCaseInsensitiveCompare($1.w) == .orderedAscending }
         guard model.queue.map(\.id) != Array(alphabetical.prefix(model.dailyGoal)).map(\.id) else { return fail("queue is alphabetical") }
         let letters = Set(model.queue.prefix(10).compactMap { $0.w.lowercased().first })
@@ -3669,8 +3814,11 @@ private enum StatusItemLayoutTests {
         model.grade(2)
         guard model.review(forWordID: current.id)?.grades == [2], model.review(forWordID: current.id)?.interval == 3 else { return fail("known grade") }
         guard model.queue.contains(where: { $0.id == current.id }) == false else { return fail("known word stayed in the new queue") }
-        let remaining = NewWordOrder.ordered(book.filter { $0.id != current.id }, bookID: "core")
+        let remaining = book.filter { $0.id != current.id }
+        guard model.current?.id == remaining.first?.id else { return fail("grading reshuffled the next new word") }
         guard model.queue.map(\.id) == Array(remaining.prefix(model.dailyGoal - 1)).map(\.id) else { return fail("queue after a known grade") }
+        model.refreshDay()
+        guard model.current?.id == remaining.first?.id else { return fail("next new word changed across rebuildQueue") }
         let reloaded = WordModel(storage: folder, defaults: defaults)
         guard reloaded.review(forWordID: current.id)?.grades == [2], reloaded.review(forWordID: current.id)?.seen == 1 else { return fail("progress not reloaded") }
         guard reloaded.queue.contains(where: { $0.id == current.id }) == false else { return fail("reloaded queue repeated a learned word") }
