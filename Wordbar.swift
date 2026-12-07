@@ -1013,7 +1013,7 @@ private enum LearningExport {
     private let storage: URL
     private let defaults: UserDefaults
     let appVersion: String
-    let releaseNotes: [ReleaseNotes.Release]
+    fileprivate let releaseNotes: [ReleaseNotes.Release]
     @Published var showWhatsNew: Bool
     var onGrade: ((Int) -> Void)?
 
@@ -1309,12 +1309,12 @@ private enum LearningExport {
         releaseNotes.first { $0.version == appVersion }?.lines ?? []
     }
 
-    func orderMode(for bookID: String) -> BookOrderMode {
+    fileprivate func orderMode(for bookID: String) -> BookOrderMode {
         if let raw = bookOrderModes[bookID], let mode = BookOrderMode(rawValue: raw) { return mode }
         return NewWordOrder.defaultMode(for: words(for: bookID))
     }
 
-    func setOrderMode(_ mode: BookOrderMode, for bookID: String) {
+    fileprivate func setOrderMode(_ mode: BookOrderMode, for bookID: String) {
         guard orderMode(for: bookID) != mode else { return }
         bookOrderModes[bookID] = mode.rawValue
         defaults.set(bookOrderModes, forKey: "bookOrderModes")
