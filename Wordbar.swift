@@ -121,6 +121,11 @@ private enum PanelKeyPolicy {
     static func shouldHijackTypedCharacter(hasMarkedText: Bool, textFieldFocused: Bool) -> Bool {
         !(hasMarkedText || textFieldFocused)
     }
+
+    /// Return on the finished study panel starts another batch. It stays out of search and out of an open card.
+    static func shouldContinueOnReturn(page: String, hasCurrentWord: Bool, searchQueryEmpty: Bool, hasMarkedText: Bool) -> Bool {
+        page == "study" && !hasCurrentWord && searchQueryEmpty && !hasMarkedText
+    }
 }
 
 /// Grade shortcuts apply to the current status-bar word even if the panel has never been opened.
@@ -1007,6 +1012,8 @@ private enum LearningExport {
     ]
     private var reviews: [String: ReviewState]
     private var customBooks: [CustomBook]
+    /// How many new words this book may introduce today. Raised by 「继续背」. Not written to the review file.
+    private var committedNewWords: [String: (day: Date, target: Int)] = [:]
     private var pendingAccentHex: String?
     private var accentCommitTask: Task<Void, Never>?
     private let speech = NSSpeechSynthesizer()
@@ -1323,6 +1330,45 @@ private enum LearningExport {
         rebuildQueue()
     }
 
+    private func newWordTarget() -> Int {
+        let goal = max(1, dailyGoal)
+        guard let stored = committedNewWords[selectedBookID],
+              Calendar.current.isDate(stored.day, inSameDayAs: Date()) else { return goal }
+        return max(goal, stored.target)
+    }
+
+    var hasMoreNewWords: Bool {
+        words(for: selectedBookID).contains { reviews[$0.id] == nil }
+    }
+
+    var hasDueWords: Bool {
+        words(for: selectedBookID).contains { reviews[$0.id].map { $0.due <= .now } ?? false }
+    }
+
+    var nextNewBatchCount: Int {
+        let remaining = words(for: selectedBookID).filter { reviews[$0.id] == nil }.count
+        return min(max(dailyGoal, 1), remaining)
+    }
+
+    /// Another batch of new words for today, the same size as the daily goal, in this book's order.
+    func continueStudying() {
+        guard hasMoreNewWords else { return }
+        if queue.contains(where: { reviews[$0.id] == nil }) { return }
+        let remaining = words(for: selectedBookID).filter { reviews[$0.id] == nil }.count
+        let batch = min(max(1, dailyGoal), remaining)
+        let raised = learnedToday + batch
+        committedNewWords[selectedBookID] = (Date(), max(newWordTarget(), raised))
+        queueIndex = 0
+        rebuildQueue()
+    }
+
+    /// Due cards are not capped. If the panel is empty while any are due, put them back in front.
+    func continueReviewing() {
+        guard hasDueWords else { return }
+        queueIndex = 0
+        rebuildQueue()
+    }
+
     private func rebuildQueue() {
         let candidates = words(for: selectedBookID)
         learnedToday = candidates.reduce(0) { count, word in
@@ -1334,7 +1380,7 @@ private enum LearningExport {
             .sorted { (reviews[$0.id]?.due ?? .distantFuture) < (reviews[$1.id]?.due ?? .distantFuture) }
         let unseen = candidates.filter { reviews[$0.id] == nil }
         let orderedNew = NewWordOrder.sequence(unseen, bookID: selectedBookID, mode: orderMode(for: selectedBookID))
-        let new = Array(orderedNew.prefix(max(0, dailyGoal - learnedToday)))
+        let new = Array(orderedNew.prefix(max(0, newWordTarget() - learnedToday)))
         queue = due + new
         queueIndex = min(queueIndex, max(0, queue.count - 1))
         revealed = false
@@ -2487,12 +2533,35 @@ struct WordPanel: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
-                    Text("今天的单词已完成").font(.title3.weight(.semibold))
-                    Text("明天会按复习时间重新出现。也可以换一本词书继续学习。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
-                        .buttonStyle(.borderedProminent)
+                    if model.hasDueWords {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("还有词到了复习时间").font(.title3.weight(.semibold))
+                        Text("今天的新词目标不会挡住到期的复习。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("继续复习") { model.continueReviewing() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                        Text("也可以按回车。").font(.caption).foregroundStyle(.secondary)
+                    } else if model.hasMoreNewWords {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("今日目标已完成 🎉").font(.title3.weight(.semibold))
+                        Text("今天的 \(model.dailyGoal) 个新词已经背完。还可以按这本词书现在的顺序，再背 \(model.nextNewBatchCount) 个。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("继续背") { model.continueStudying() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                        Text("按回车也行。多背的词会计入复习，已经背过的进度不会清掉。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("这本词书暂时没有要背的词").font(.title3.weight(.semibold))
+                        Text("新词已经学完。还没到复习时间的词会按原来的时间回来，也可以换一本词书。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 25)
             }
             if !model.exportMessage.isEmpty {
@@ -2947,7 +3016,7 @@ struct WordPanel: View {
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .wordCard(raised: false)
-            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。新词默认沿用词书原来的顺序。整本按字母排列时才会自动打乱，避免新词全是 a 开头；可在「设置 → 词书」里改回。已经记过的词仍按原来的复习时间回来。")
+            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。每天的新词个数是目标，背完后可以在学习页按「继续背」再来一组。新词默认沿用词书原来的顺序。整本按字母排列时才会自动打乱，避免新词全是 a 开头；可在「设置 → 词书」里改回。已经记过的词仍按原来的复习时间回来。到期的复习不受这个个数限制。")
                 .font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 10) {
                 Text("带给 AI 辅导").font(.headline)
@@ -3252,7 +3321,8 @@ struct WordPanel: View {
         } else {
             button.title = wordTitle
         }
-        button.toolTip = model.current.map { "\($0.w) · \($0.senses.first?.zh ?? "") · \(model.bookTitle)" } ?? "今天的单词已完成"
+        button.toolTip = model.current.map { "\($0.w) · \($0.senses.first?.zh ?? "") · \(model.bookTitle)" }
+            ?? (model.hasMoreNewWords ? "今日目标已完成，打开面板可以继续背" : "今天没有待背的词")
     }
 
     private func showGradeFeedback(_ quality: Int) {
@@ -3426,6 +3496,21 @@ struct WordPanel: View {
         localPanelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
             if event.type == .keyDown {
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    if PanelKeyPolicy.shouldContinueOnReturn(page: self.model.page,
+                        hasCurrentWord: self.model.current != nil,
+                        searchQueryEmpty: self.model.searchQuery.isEmpty,
+                        hasMarkedText: self.fieldEditorHasMarkedText()) {
+                        if self.model.hasDueWords {
+                            self.model.continueReviewing()
+                            return nil
+                        }
+                        if self.model.hasMoreNewWords {
+                            self.model.continueStudying()
+                            return nil
+                        }
+                    }
+                }
                 if event.keyCode == 53 {
                     switch PanelKeyPolicy.escapeAction(hasMarkedText: self.fieldEditorHasMarkedText(),
                         searchFieldFocused: self.isEditingSearchField(),
@@ -3674,6 +3759,7 @@ private enum StatusItemLayoutTests {
         guard queueStability() else { return false }
         guard changelog() else { return false }
         guard modelFlow() else { return false }
+        guard extraBatch() else { return false }
         return true
     }
 
@@ -3889,8 +3975,9 @@ private enum StatusItemLayoutTests {
         guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
               let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
         let releases = ReleaseNotes.parse(text)
-        guard releases.first?.version == "0.9.6" else { return fail("changelog newest") }
-        guard releases.contains(where: { $0.version == "0.9.5" }),
+        guard releases.first?.version == "0.9.7" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.6" }),
+              releases.contains(where: { $0.version == "0.9.5" }),
               releases.contains(where: { $0.version == "0.8.0" }),
               releases.contains(where: { $0.version == "0.1.1" }) else { return fail("changelog history") }
         let versions = releases.map { $0.version.split(separator: ".").compactMap { Int($0) } }
@@ -3898,11 +3985,13 @@ private enum StatusItemLayoutTests {
             return fail("changelog not newest first")
         }
         let current = releases[0].lines.joined()
-        guard current.contains("打乱"), current.contains("导出"), current.contains("更新日志"),
-              current.contains("⌃⇧") else { return fail("0.9.6 notes") }
-        guard ReleaseNotes.shouldPrompt(current: "0.9.6", seen: nil, releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.6", seen: "0.9.5", releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.6", seen: "0.9.6", releases: releases) == false,
+        guard current.contains("继续背") else { return fail("0.9.7 notes") }
+        let previous = releases.first { $0.version == "0.9.6" }?.lines.joined() ?? ""
+        guard previous.contains("打乱"), previous.contains("导出"), previous.contains("更新日志"),
+              previous.contains("⌃⇧") else { return fail("0.9.6 notes") }
+        guard ReleaseNotes.shouldPrompt(current: "0.9.7", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.7", seen: "0.9.6", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.7", seen: "0.9.7", releases: releases) == false,
               ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
         let name = "esai-wordbar-notes-\(UUID().uuidString)"
         guard let defaults = suite(name) else { return fail("notes defaults") }
@@ -3910,9 +3999,9 @@ private enum StatusItemLayoutTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = WordModel(storage: folder, defaults: defaults)
-        guard model.appVersion == "0.9.6", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("导出") }) else { return fail("first launch prompt") }
+        guard model.appVersion == "0.9.7", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("继续背") }) else { return fail("first launch prompt") }
         model.dismissWhatsNew()
-        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.6" else { return fail("dismiss prompt") }
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.7" else { return fail("dismiss prompt") }
         let again = WordModel(storage: folder, defaults: defaults)
         guard again.showWhatsNew == false else { return fail("prompt shown twice") }
         return true
@@ -3991,6 +4080,89 @@ private enum StatusItemLayoutTests {
         guard jsonObject(in: markdown) != nil else { return fail("model export json") }
         return true
     }
+
+    private static func extraBatch() -> Bool {
+        let sourceWords = ["zeta", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht", "kite", "nest", "wolf", "igloo"].map { entry($0, cefr: "B1") }
+        let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        let name = "esai-wordbar-extra-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("extra defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let books = [
+                CustomBook(id: "goal.source", title: "顺序", words: sourceWords),
+                CustomBook(id: "goal.alpha", title: "字母", words: alpha)
+            ]
+            try JSONEncoder().encode(books).write(to: folder.appendingPathComponent("custom-books.json"))
+        } catch {
+            return fail("extra books \(error)")
+        }
+        let model = WordModel(storage: folder, defaults: defaults)
+        model.dailyGoal = 4
+        model.selectBook("goal.source", persistSelection: false)
+        guard model.orderMode(for: "goal.source") == .source else { return fail("extra book shuffled") }
+        guard model.queue.map(\.id) == Array(sourceWords.prefix(4)).map(\.id) else { return fail("extra initial queue") }
+        for index in 0..<4 {
+            guard model.current?.id == sourceWords[index].id else { return fail("extra graded out of order") }
+            model.grade(2)
+        }
+        guard model.current == nil, model.learnedToday == 4, model.hasMoreNewWords, model.hasDueWords == false else { return fail("goal did not finish") }
+        guard model.nextNewBatchCount == 4 else { return fail("batch size") }
+        model.move(1)
+        model.move(-1)
+        guard model.current == nil else { return fail("idle advance pulled a word") }
+        let saved = sourceWords[0].id
+        guard model.review(forWordID: saved)?.grades == [2], model.review(forWordID: saved)?.seen == 1 else { return fail("goal progress missing") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (4..<8).map({ sourceWords[$0].id }) else { return fail("first extra batch") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (4..<8).map({ sourceWords[$0].id }) else { return fail("repeat continue grew the batch") }
+        guard let started = model.current?.id else { return fail("extra batch had no word") }
+        model.grade(1)
+        guard model.review(forWordID: started)?.grades == [1], model.review(forWordID: started)?.seen == 1 else { return fail("extra word was not scheduled") }
+        guard model.queue.contains(where: { $0.id == started }) == false else { return fail("started extra word stayed new") }
+        guard model.current?.id == sourceWords[5].id else { return fail("extra batch reshuffled") }
+        model.refreshDay()
+        guard model.current?.id == sourceWords[5].id else { return fail("refresh dropped the extra batch") }
+        guard model.review(forWordID: saved)?.grades == [2] else { return fail("continue cleared old progress") }
+        while model.current != nil { model.grade(2) }
+        guard model.current == nil, model.learnedToday == 8 else { return fail("second goal not finished \(model.learnedToday)") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (8..<12).map({ sourceWords[$0].id }) else { return fail("second extra batch") }
+        model.selectBook("goal.alpha", persistSelection: false)
+        guard model.orderMode(for: "goal.alpha") == .shuffle else { return fail("alpha book did not shuffle") }
+        let shuffled = NewWordOrder.sequence(alpha, bookID: "goal.alpha", mode: .shuffle)
+        guard model.queue.map(\.id) == Array(shuffled.prefix(4)).map(\.id) else { return fail("other book inherited the extra batch") }
+        model.selectBook("goal.source", persistSelection: false)
+        guard model.queue.map(\.id) == (8..<12).map({ sourceWords[$0].id }) else { return fail("book switch dropped the extra batch") }
+        guard model.review(forWordID: saved)?.seen == 1 else { return fail("book switch dropped progress") }
+
+        var payload: [String: ReviewState] = [:]
+        for word in sourceWords {
+            if let review = model.review(forWordID: word.id) { payload[word.id] = review }
+        }
+        payload[sourceWords[11].id] = ReviewState(interval: 1, due: Date().addingTimeInterval(-60), seen: 4, last: Date().addingTimeInterval(-86400), grades: [1])
+        do {
+            try JSONEncoder().encode(payload).write(to: folder.appendingPathComponent("reviews.json"))
+        } catch {
+            return fail("write due \(error)")
+        }
+        let reloaded = WordModel(storage: folder, defaults: defaults)
+        reloaded.dailyGoal = 4
+        reloaded.selectBook("goal.source", persistSelection: false)
+        guard reloaded.current?.id == sourceWords[11].id else { return fail("due card hidden after the goal") }
+        guard reloaded.review(forWordID: saved)?.grades == [2] else { return fail("reload lost progress") }
+        reloaded.grade(2)
+        guard reloaded.review(forWordID: sourceWords[11].id)?.grades == [1, 2] else { return fail("due review was not scheduled") }
+        guard reloaded.current == nil else { return fail("due review opened another new batch by itself") }
+        reloaded.continueStudying()
+        guard reloaded.queue.map(\.id) == (8..<11).map({ sourceWords[$0].id }) else { return fail("continue after a due card \(reloaded.queue.map(\.w))") }
+        guard reloaded.review(forWordID: saved)?.grades == [2] else { return fail("continue after reload cleared progress") }
+        return true
+    }
 }
 
 @main struct WordbarApp {
@@ -4019,7 +4191,12 @@ private enum StatusItemLayoutTests {
                   PanelKeyPolicy.escapeAction(hasMarkedText: false, searchFieldFocused: false, queryIsEmpty: true) == .closePanel,
                   PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: true, textFieldFocused: false) == false,
                   PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: true) == false,
-                  PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: false) == true else {
+                  PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: false) == true,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: false),
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: true, searchQueryEmpty: true, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: false, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "search", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: true) == false else {
                 print("KEY_POLICY_FAIL"); exit(1)
             }
             guard SearchBarMetrics.textLeadingInset >= 28,
@@ -4044,7 +4221,7 @@ private enum StatusItemLayoutTests {
             guard StatusItemLayoutTests.run() else { print("STATUS_FIT_FAIL"); exit(1) }
             guard GradeHotKeyTests.run() else { print("GRADE_HOTKEY_FAIL"); exit(1) }
             guard LearningFlowTests.run() else { exit(1) }
-            print("SELF_TEST_OK search-nav key-policy metrics query-routing status-fit grade-hotkey order-export")
+            print("SELF_TEST_OK search-nav key-policy metrics query-routing status-fit grade-hotkey order-export extra-batch")
             return
         }
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--download-check") }) {
