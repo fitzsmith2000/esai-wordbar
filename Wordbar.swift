@@ -150,6 +150,87 @@ private enum PanelKeyPolicy {
     }
 }
 
+enum PracticeAction: Equatable {
+    case reveal
+    case grade
+    case wrong
+}
+
+struct PracticeDrill: Equatable {
+    var revealed = false
+    var finished = false
+    var hint: String?
+    var pulseReveal = false
+    var pulseGrades = false
+
+    /// Grading before the answer is showing only reveals it. Nothing here is a real review.
+    mutating func apply(_ action: PracticeAction) -> Bool {
+        switch action {
+        case .reveal:
+            revealed = true
+            hint = nil
+            pulseReveal = false
+            pulseGrades = false
+            return false
+        case .grade:
+            if !revealed {
+                revealed = true
+                hint = nil
+                pulseReveal = false
+                pulseGrades = false
+                return false
+            }
+            finished = true
+            return true
+        case .wrong:
+            if revealed {
+                hint = "按彩色键"
+                pulseGrades = true
+                pulseReveal = false
+            } else {
+                hint = "按这个"
+                pulseReveal = true
+                pulseGrades = false
+            }
+            return false
+        }
+    }
+}
+
+enum CoachTip: String, Equatable {
+    case goal
+    case export
+    case hotkey
+
+    var line: String {
+        switch self {
+        case .goal: return "今天的目标完成了。想再背就按「继续背」。"
+        case .export: return "已经背了不少。可以「导出」给 AI 出题。"
+        case .hotkey: return "快捷键没注册上。到设置里按「恢复默认快捷键」。"
+        }
+    }
+}
+
+enum CoachTips {
+    static func pick(goalDone: Bool, learned: Int, hotkeyFailed: Bool, dismissed: Set<String>) -> CoachTip? {
+        if hotkeyFailed, !dismissed.contains(CoachTip.hotkey.rawValue) { return .hotkey }
+        if goalDone, !dismissed.contains(CoachTip.goal.rawValue) { return .goal }
+        if learned >= 20, !dismissed.contains(CoachTip.export.rawValue) { return .export }
+        return nil
+    }
+}
+
+enum OnboardingBanner: Equatable {
+    case whatsNew
+    case tip(CoachTip)
+
+    static func current(showWhatsNew: Bool, tip: CoachTip?) -> OnboardingBanner? {
+        if showWhatsNew { return .whatsNew }
+        if let tip { return .tip(tip) }
+        return nil
+    }
+}
+
 /// Grade shortcuts apply to the current status-bar word even if the panel has never been opened.
 private enum GradeHotKeyPolicy {
     static func shouldApply(hasCurrentWord: Bool) -> Bool { hasCurrentWord }
@@ -1023,6 +1104,13 @@ private enum LearningExport {
     @Published var collinsExpanded = true
     @Published var speechMessage = ""
     @Published var hotKeyMessage = ""
+    @Published var onboardingStep = 1
+    @Published var onboardingVisible = false
+    @Published var drill = PracticeDrill()
+    var forceReveal = false
+    var onPresentOnboarding: (() -> Void)?
+    var onDismissOnboarding: (() -> Void)?
+    private var dismissedCoachTips: Set<String> = []
     @Published var nextShortcut: WordHotKey
     @Published var previousShortcut: WordHotKey
     @Published var meaningShortcut: WordHotKey
@@ -1046,6 +1134,9 @@ private enum LearningExport {
     }
     @Published var autoMinutes: Int {
         didSet { defaults.set(autoMinutes, forKey: "autoMinutes"); onTimerChange?() }
+    }
+    @Published var recallFirst: Bool {
+        didSet { defaults.set(recallFirst, forKey: "recallFirst") }
     }
     @Published var appearanceMode: String {
         didSet {
@@ -1123,6 +1214,10 @@ private enum LearningExport {
         selectedDictionaryID = defaults.string(forKey: "selectedDictionaryID") ?? "collins"
         dailyGoal = LearnerDefaults.resolvedDailyGoal(defaults)
         autoMinutes = LearnerDefaults.resolvedAutoMinutes(defaults)
+        recallFirst = defaults.object(forKey: "recallFirst") as? Bool ?? true
+        if let savedTips = defaults.stringArray(forKey: "dismissedCoachTips") {
+            dismissedCoachTips = Set(savedTips)
+        }
         appearanceMode = LearnerDefaults.resolvedAppearance(defaults)
         glassBackground = defaults.object(forKey: "glassBackground") as? Bool ?? true
         statusFontSize = LearnerDefaults.resolvedStatusFontSize(defaults)
@@ -1386,6 +1481,64 @@ private enum LearningExport {
     func dismissWhatsNew() {
         defaults.set(appVersion, forKey: "seenChangelogVersion")
         showWhatsNew = false
+    }
+
+    var shouldShowOnboarding: Bool {
+        defaults.string(forKey: "onboardingSeenVersion") != appVersion && !appVersion.isEmpty
+    }
+
+    var practiceWord: WordEntry? {
+        current ?? words(for: selectedBookID).first
+    }
+
+    var learnedWordCount: Int {
+        words(for: selectedBookID).filter { reviews[$0.id] != nil }.count
+    }
+
+    var dailyGoalReached: Bool {
+        learnedToday >= dailyGoal && current == nil && hasMoreNewWords && !hasDueWords
+    }
+
+    var hotkeyRegistrationFailed: Bool {
+        hotKeyMessage.hasPrefix("这些快捷键没能注册") || hotKeyMessage.hasPrefix("默认快捷键没能注册")
+    }
+
+    var coachTip: CoachTip? {
+        CoachTips.pick(goalDone: dailyGoalReached, learned: learnedWordCount,
+            hotkeyFailed: hotkeyRegistrationFailed, dismissed: dismissedCoachTips)
+    }
+
+    func dismissCoachTip() {
+        guard let tip = coachTip else { return }
+        objectWillChange.send()
+        dismissedCoachTips.insert(tip.rawValue)
+        defaults.set(Array(dismissedCoachTips), forKey: "dismissedCoachTips")
+    }
+
+    func chooseOnboardingBook(_ id: String) {
+        selectBook(id)
+        drill = PracticeDrill()
+        onboardingStep = 2
+    }
+
+    /// Practice keypresses never call grade(), so they do not change today's count or the review file.
+    func practice(_ action: PracticeAction) {
+        if drill.apply(action) { onboardingStep = 3 }
+    }
+
+    func replayOnboarding() {
+        drill = PracticeDrill()
+        onboardingStep = 1
+        onboardingVisible = true
+        onPresentOnboarding?()
+    }
+
+    func finishOnboarding() {
+        defaults.set(appVersion, forKey: "onboardingSeenVersion")
+        onboardingVisible = false
+        drill = PracticeDrill()
+        onboardingStep = 1
+        onDismissOnboarding?()
     }
 
     var whatsNewLines: [String] {
@@ -2387,6 +2540,136 @@ private struct ScrollBackgroundClear: ViewModifier {
     }
 }
 
+private struct OnboardingView: View {
+    @ObservedObject var model: WordModel
+    private var accent: Color { Color(red: 0.04, green: 0.52, blue: 0.32) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(title).font(.title.weight(.bold))
+                Spacer()
+                Button("跳过") { model.finishOnboarding() }
+                    .buttonStyle(.bordered).controlSize(.large)
+            }
+            switch model.onboardingStep {
+            case 1: bookStep
+            case 2: practiceStep
+            default: doneStep
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(22)
+        .frame(width: 420, height: 540, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var title: String {
+        switch model.onboardingStep {
+        case 1: return "选一本词书"
+        case 2: return "试一下"
+        default: return "好了！"
+        }
+    }
+
+    private var bookStep: some View {
+        VStack(spacing: 10) {
+            ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
+                Button { model.chooseOnboardingBook(book.id) } label: {
+                    Text(book.title).font(.title2.weight(.semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+                        .background(book.id == "core" ? accent.opacity(0.14) : Color.primary.opacity(0.04),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(book.id == "core" ? accent : Color.clear, lineWidth: 3))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var practiceStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(model.practiceWord?.w ?? "word")
+                .font(.system(size: 40, weight: .medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if model.drill.revealed {
+                Text(model.practiceWord?.senses.first?.zh ?? "中文")
+                    .font(.title2.weight(.semibold)).foregroundStyle(accent)
+            }
+            if let hint = model.drill.hint {
+                Text(hint).font(.title3.weight(.semibold)).foregroundStyle(accent)
+            }
+            Button { model.practice(.reveal) } label: {
+                Text("Option + 1  看中文").font(.title3.weight(.bold))
+                    .frame(maxWidth: .infinity).frame(height: 64)
+                    .foregroundStyle(accent)
+                    .background(accent.opacity(model.drill.pulseReveal ? 0.28 : 0.10),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(accent, lineWidth: model.drill.pulseReveal ? 4 : 1))
+            }
+            .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                practiceKey("Q", "忘了", Color(red: 0.84, green: 0.22, blue: 0.18))
+                practiceKey("W", "模糊", Color(red: 0.72, green: 0.48, blue: 0.02))
+                practiceKey("E", "认识", accent)
+            }
+        }
+    }
+
+    private func practiceKey(_ key: String, _ name: String, _ tint: Color) -> some View {
+        Button { model.practice(.grade) } label: {
+            VStack(spacing: 4) {
+                Text(key).font(.system(size: 28, weight: .bold))
+                Text(name).font(.headline)
+            }
+            .frame(maxWidth: .infinity).frame(height: 84)
+            .foregroundStyle(tint)
+            .background(tint.opacity(model.drill.pulseGrades ? 0.28 : 0.10),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(tint, lineWidth: model.drill.pulseGrades ? 4 : 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var doneStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            menuBarPicture
+            Text("平时点这里背单词，快捷键在任何软件里都能用")
+                .font(.title3.weight(.semibold))
+            Button("开始") { model.finishOnboarding() }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var menuBarPicture: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(model.practiceWord?.w ?? "word")
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Capsule().fill(Color.white))
+                    .foregroundStyle(.black)
+                Spacer()
+                Image(systemName: "wifi")
+                Image(systemName: "battery.100")
+                Text("9:41").font(.system(size: 12, weight: .semibold))
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(Color(white: 0.90))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Image(systemName: "arrow.up")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(accent)
+                .padding(.leading, 36)
+        }
+    }
+}
+
 struct WordPanel: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -2408,6 +2691,8 @@ struct WordPanel: View {
             }
             if model.showWhatsNew && !model.whatsNewLines.isEmpty {
                 whatsNewBanner.padding(.horizontal, 17).padding(.top, 10)
+            } else if let tip = model.coachTip {
+                coachTipBanner(tip).padding(.horizontal, 17).padding(.top, 10)
             }
             ScrollView {
                 Group {
@@ -2455,8 +2740,10 @@ struct WordPanel: View {
         }
         .onChange(of: model.page) { page in
             if page == "study" {
-                if !model.revealed { model.revealCurrent() }
-                else { model.loadCollins() }
+                if model.forceReveal || !model.recallFirst {
+                    if !model.revealed { model.revealCurrent() }
+                    else { model.loadCollins() }
+                }
             }
         }
     }
@@ -3135,6 +3422,8 @@ struct WordPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("学习计划").font(.headline)
                 Stepper("每天新词 \(model.dailyGoal) 个", value: $model.dailyGoal, in: 1...50)
+                Toggle("先回忆再看答案", isOn: $model.recallFirst)
+                    .toggleStyle(.switch).controlSize(.mini)
                 Picker("自动换词", selection: $model.autoMinutes) {
                     Text("关闭").tag(0)
                     Text("15 分钟").tag(15)
@@ -3197,6 +3486,8 @@ struct WordPanel: View {
             UpdateControls(service: model.updates)
             Button("更新日志") { model.page = "changelog" }
                 .buttonStyle(.bordered)
+            Button("重新查看引导") { model.replayOnboarding() }
+                .buttonStyle(.bordered)
         }
     }
 
@@ -3216,6 +3507,16 @@ struct WordPanel: View {
                 model.page = "changelog"
             }
             .buttonStyle(.plain).font(.caption).foregroundStyle(accent)
+        }
+        .padding(12).wordCard(raised: false)
+    }
+
+    private func coachTipBanner(_ tip: CoachTip) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(tip.line).font(.callout)
+            Spacer(minLength: 8)
+            Button("知道了") { model.dismissCoachTip() }
+                .buttonStyle(.bordered).controlSize(.small)
         }
         .padding(12).wordCard(raised: false)
     }
@@ -3260,7 +3561,7 @@ struct WordPanel: View {
     }
 }
 
-@MainActor final class WordbarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+@MainActor final class WordbarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let model = WordModel()
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
@@ -3277,6 +3578,9 @@ struct WordPanel: View {
     private var timer: Timer?
     private var dayTimer: Timer?
     private var previewWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
+    private var onboardingMonitor: Any?
+    private var onboardingSnapshot = false
     private var localPanelMonitor: Any?
     private var globalPanelMonitor: Any?
     private var panelResignObserver: NSObjectProtocol?
@@ -3286,13 +3590,16 @@ struct WordPanel: View {
             guard let self else { return }
             self.clearGradeFeedback()
             self.updateStatus()
-            if (self.previewWindow != nil || self.popover.isShown) && self.model.page == "study" && !self.model.revealed {
+            if (self.model.forceReveal || !self.model.recallFirst),
+               (self.previewWindow != nil || self.popover.isShown),
+               self.model.page == "study", !self.model.revealed {
                 self.model.revealCurrent()
             }
         }
         let snapshotPath = CommandLine.arguments.first(where: { $0.hasPrefix("--snapshot=") })
             .map { String($0.split(separator: "=", maxSplits: 1).last ?? "") }
         if CommandLine.arguments.contains("--preview") || snapshotPath != nil {
+            model.forceReveal = true
             if let appearance = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-appearance=") })
                 .map({ String($0.split(separator: "=", maxSplits: 1).last ?? "") }) {
                 model.persistAppearance = false
@@ -3349,6 +3656,8 @@ struct WordPanel: View {
         model.onHotKeyChange = { [weak self] in self?.registerHotKeys() ?? false }
         model.onStatusFontChange = { [weak self] in self?.applyStatusFont() }
         model.onGrade = { [weak self] quality in self?.showGradeFeedback(quality) }
+        model.onPresentOnboarding = { [weak self] in self?.presentOnboarding() }
+        model.onDismissOnboarding = { [weak self] in self?.closeOnboarding() }
         applyAppearance()
         updateStatus()
         scheduleTimer()
@@ -3421,13 +3730,101 @@ struct WordPanel: View {
                     let revealed = self?.model.revealed == true
                     let responder = self?.popover.contentViewController?.view.window?.firstResponder
                     let searchFocused = responder is NSTextView
+                    let recall = self?.model.recallFirst == true && self?.model.forceReveal != true
                     print("FOCUS_CHECK active=\(active) key=\(key) shown=\(shown) revealed=\(revealed) search=\(searchFocused) responder=\(responder.map { String(describing: type(of: $0)) } ?? "none")")
-                    exit(active && key && shown && revealed
+                    exit(active && key && shown && revealed == !recall
                         && (!CommandLine.arguments.contains("--search-focus-check") || searchFocused) ? 0 : 2)
                 }
             }
         } else if CommandLine.arguments.contains("--show-panel") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.togglePopover() }
+        } else if let shot = Self.onboardingShot() {
+            model.onboardingStep = shot.screen
+            model.onboardingVisible = true
+            presentOnboarding(snapshotPath: shot.path)
+        } else if model.shouldShowOnboarding {
+            model.onboardingVisible = true
+            presentOnboarding()
+        }
+    }
+
+    private static func onboardingShot() -> (screen: Int, path: String)? {
+        guard let index = CommandLine.arguments.firstIndex(of: "--onboarding-shot"),
+              CommandLine.arguments.count > index + 2,
+              let screen = Int(CommandLine.arguments[index + 1]),
+              (1...3).contains(screen) else { return nil }
+        return (screen, CommandLine.arguments[index + 2])
+    }
+
+    private func presentOnboarding(snapshotPath: String? = nil) {
+        onboardingSnapshot = snapshotPath != nil
+        let window = onboardingWindow ?? NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 540),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        window.title = "新手引导"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = .windowBackgroundColor
+        window.level = .floating
+        window.delegate = self
+        window.contentViewController = NSHostingController(rootView: OnboardingView(model: model))
+        window.center()
+        onboardingWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if onboardingMonitor == nil {
+            onboardingMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.onboardingWindow?.isKeyWindow == true, self.model.onboardingStep == 2 else { return event }
+                if !event.isARepeat { self.handleOnboardingKey(event) }
+                return nil
+            }
+        }
+        guard let snapshotPath else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            guard let self else { return }
+            WordbarDelegate.writeSnapshot(of: window, to: snapshotPath)
+            let renderer = ImageRenderer(content: OnboardingView(model: self.model).frame(width: 420, height: 540))
+            renderer.scale = 2
+            if let image = renderer.nsImage, let tiff = image.tiffRepresentation,
+               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: snapshotPath + ".render.png"))
+                print("ONBOARDING_RENDER \(snapshotPath).render.png")
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func closeOnboarding() {
+        if let onboardingMonitor {
+            NSEvent.removeMonitor(onboardingMonitor)
+            self.onboardingMonitor = nil
+        }
+        let window = onboardingWindow
+        onboardingWindow = nil
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === onboardingWindow else { return }
+        if onboardingSnapshot { return }
+        onboardingWindow = nil
+        if let onboardingMonitor {
+            NSEvent.removeMonitor(onboardingMonitor)
+            self.onboardingMonitor = nil
+        }
+        model.finishOnboarding()
+    }
+
+    private func handleOnboardingKey(_ event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let plainOrOption = mods.isEmpty || mods == .option
+        guard plainOrOption else { model.practice(.wrong); return }
+        switch Int(event.keyCode) {
+        case kVK_ANSI_1: model.practice(.reveal)
+        case kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_E: model.practice(.grade)
+        default: model.practice(.wrong)
         }
     }
 
@@ -3622,7 +4019,8 @@ struct WordPanel: View {
             applyAppearance()
             model.updateSearchQuery("")
             model.page = "study"
-            model.revealCurrent()
+            if model.recallFirst && !model.forceReveal { model.revealed = false }
+            else { model.revealCurrent() }
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             focusPanel()
@@ -3932,6 +4330,7 @@ private enum StatusItemLayoutTests {
         guard changelog() else { return false }
         guard modelFlow() else { return false }
         guard extraBatch() else { return false }
+        guard onboardingFlow() else { return false }
         return true
     }
 
@@ -4219,8 +4618,9 @@ private enum StatusItemLayoutTests {
         guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
               let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
         let releases = ReleaseNotes.parse(text)
-        guard releases.first?.version == "0.9.9" else { return fail("changelog newest") }
-        guard releases.contains(where: { $0.version == "0.9.8" }),
+        guard releases.first?.version == "1.0.0" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.9" }),
+              releases.contains(where: { $0.version == "0.9.8" }),
               releases.contains(where: { $0.version == "0.9.7" }),
               releases.contains(where: { $0.version == "0.9.6" }),
               releases.contains(where: { $0.version == "0.9.5" }),
@@ -4231,7 +4631,9 @@ private enum StatusItemLayoutTests {
             return fail("changelog not newest first")
         }
         let current = releases[0].lines.joined()
-        guard current.contains("Option"), current.contains("Q") else { return fail("0.9.9 notes") }
+        guard current.contains("引导"), current.contains("继续背") else { return fail("1.0.0 notes") }
+        let notes099 = releases.first { $0.version == "0.9.9" }?.lines.joined() ?? ""
+        guard notes099.contains("Option"), notes099.contains("Q") else { return fail("0.9.9 notes") }
         let notes098 = releases.first { $0.version == "0.9.8" }?.lines.joined() ?? ""
         guard notes098.contains("恢复默认") else { return fail("0.9.8 notes") }
         let notes097 = releases.first { $0.version == "0.9.7" }?.lines.joined() ?? ""
@@ -4239,9 +4641,9 @@ private enum StatusItemLayoutTests {
         let previous = releases.first { $0.version == "0.9.6" }?.lines.joined() ?? ""
         guard previous.contains("打乱"), previous.contains("导出"), previous.contains("更新日志"),
               previous.contains("Control") else { return fail("0.9.6 notes") }
-        guard ReleaseNotes.shouldPrompt(current: "0.9.9", seen: nil, releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.9", seen: "0.9.8", releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.9", seen: "0.9.9", releases: releases) == false,
+        guard ReleaseNotes.shouldPrompt(current: "1.0.0", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "1.0.0", seen: "0.9.9", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "1.0.0", seen: "1.0.0", releases: releases) == false,
               ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
         let name = "esai-wordbar-notes-\(UUID().uuidString)"
         guard let defaults = suite(name) else { return fail("notes defaults") }
@@ -4249,9 +4651,9 @@ private enum StatusItemLayoutTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = WordModel(storage: folder, defaults: defaults)
-        guard model.appVersion == "0.9.9", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("Option") }) else { return fail("first launch prompt") }
+        guard model.appVersion == "1.0.0", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("引导") }) else { return fail("first launch prompt") }
         model.dismissWhatsNew()
-        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.9" else { return fail("dismiss prompt") }
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "1.0.0" else { return fail("dismiss prompt") }
         let again = WordModel(storage: folder, defaults: defaults)
         guard again.showWhatsNew == false else { return fail("prompt shown twice") }
         return true
@@ -4411,6 +4813,74 @@ private enum StatusItemLayoutTests {
         reloaded.continueStudying()
         guard reloaded.queue.map(\.id) == (8..<11).map({ sourceWords[$0].id }) else { return fail("continue after a due card \(reloaded.queue.map(\.w))") }
         guard reloaded.review(forWordID: saved)?.grades == [2] else { return fail("continue after reload cleared progress") }
+        return true
+    }
+
+    private static func onboardingFlow() -> Bool {
+        var hidden = PracticeDrill()
+        guard hidden.apply(.wrong) == false, hidden.hint == "按这个", hidden.pulseReveal else { return fail("practice hint") }
+        guard hidden.apply(.grade) == false, hidden.revealed, hidden.finished == false else { return fail("grade before reveal") }
+        guard hidden.apply(.wrong) == false, hidden.hint == "按彩色键", hidden.pulseGrades else { return fail("grade hint") }
+        guard hidden.apply(.grade) else { return fail("grade should finish") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: true, dismissed: []) == .hotkey else { return fail("tip priority") }
+        guard CoachTips.pick(goalDone: true, learned: 3, hotkeyFailed: false, dismissed: []) == .goal else { return fail("goal tip") }
+        guard CoachTips.pick(goalDone: false, learned: 20, hotkeyFailed: false, dismissed: []) == .export else { return fail("export tip") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: false, dismissed: ["goal"]) == .export else { return fail("next tip") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: false, dismissed: ["goal", "export"]) == nil else { return fail("tips stay dismissed") }
+        guard OnboardingBanner.current(showWhatsNew: true, tip: .goal) == .whatsNew else { return fail("banner slot") }
+        guard OnboardingBanner.current(showWhatsNew: false, tip: .goal) == .tip(.goal) else { return fail("tip banner") }
+
+        let name = "esai-wordbar-onboarding-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("onboarding defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: defaults)
+        guard model.recallFirst else { return fail("recall first default") }
+        guard model.shouldShowOnboarding else { return fail("onboarding should show") }
+        guard let wordID = model.current?.id else { return fail("no practice word") }
+        let learned = model.learnedToday
+        model.practice(.reveal)
+        model.practice(.grade)
+        guard model.onboardingStep == 3, model.drill.finished else { return fail("practice did not finish") }
+        guard model.review(forWordID: wordID) == nil, model.learnedToday == learned else { return fail("practice was recorded") }
+        model.finishOnboarding()
+        guard model.shouldShowOnboarding == false else { return fail("onboarding shown twice") }
+        model.replayOnboarding()
+        guard model.onboardingVisible, model.shouldShowOnboarding == false else { return fail("replay reset the flag") }
+        model.practice(.grade)
+        model.practice(.grade)
+        guard model.review(forWordID: wordID) == nil, model.learnedToday == learned else { return fail("replay graded") }
+        let again = WordModel(storage: folder, defaults: defaults)
+        guard again.shouldShowOnboarding == false else { return fail("onboarding flag not saved") }
+
+        let words = ["one", "two", "three"].map { entry($0, cefr: "B1") }
+        let tipName = "esai-wordbar-tips-\(UUID().uuidString)"
+        guard let tipDefaults = suite(tipName) else { return fail("tip defaults") }
+        defer { tipDefaults.removePersistentDomain(forName: tipName) }
+        let tipFolder = FileManager.default.temporaryDirectory.appendingPathComponent(tipName, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tipFolder) }
+        do {
+            try FileManager.default.createDirectory(at: tipFolder, withIntermediateDirectories: true)
+            try JSONEncoder().encode([CustomBook(id: "tip.book", title: "提示", words: words)])
+                .write(to: tipFolder.appendingPathComponent("custom-books.json"))
+        } catch { return fail("tip books \(error)") }
+        let tips = WordModel(storage: tipFolder, defaults: tipDefaults)
+        tips.dismissWhatsNew()
+        tips.dailyGoal = 1
+        tips.selectBook("tip.book")
+        tips.grade(2)
+        guard tips.coachTip == .goal else { return fail("goal tip missing \(tips.learnedToday)") }
+        tips.dismissCoachTip()
+        guard tips.coachTip == nil else { return fail("goal tip stayed") }
+        let tipsAgain = WordModel(storage: tipFolder, defaults: tipDefaults)
+        tipsAgain.dismissWhatsNew()
+        tipsAgain.selectBook("tip.book", persistSelection: false)
+        guard tipsAgain.coachTip == nil else { return fail("goal tip returned") }
+        tipsAgain.hotKeyMessage = "这些快捷键没能注册：下一词 Option + 3（⌥3）。"
+        guard tipsAgain.coachTip == .hotkey else { return fail("hotkey tip") }
+        tipsAgain.dismissCoachTip()
+        guard tipsAgain.coachTip == nil else { return fail("hotkey tip stayed") }
         return true
     }
 }
