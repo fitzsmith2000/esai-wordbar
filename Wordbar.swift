@@ -126,6 +126,28 @@ private enum PanelKeyPolicy {
     static func shouldContinueOnReturn(page: String, hasCurrentWord: Bool, searchQueryEmpty: Bool, hasMarkedText: Bool) -> Bool {
         page == "study" && !hasCurrentWord && searchQueryEmpty && !hasMarkedText
     }
+
+    enum StudyKeyAction: Equatable {
+        case revealMeaning
+        case previous
+        case next
+        case grade(Int)
+    }
+
+    /// Plain 1/2/3 and Q/W/E while the panel is open. Key codes only, so Option cannot turn them into å or ∑. No modifiers, and not while a text field is focused.
+    static func studyKeyAction(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags, textFieldFocused: Bool, hasMarkedText: Bool) -> StudyKeyAction? {
+        if textFieldFocused || hasMarkedText { return nil }
+        if !modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return nil }
+        switch Int(keyCode) {
+        case kVK_ANSI_1: return .revealMeaning
+        case kVK_ANSI_2: return .previous
+        case kVK_ANSI_3: return .next
+        case kVK_ANSI_Q: return .grade(0)
+        case kVK_ANSI_W: return .grade(1)
+        case kVK_ANSI_E: return .grade(2)
+        default: return nil
+        }
+    }
 }
 
 /// Grade shortcuts apply to the current status-bar word even if the panel has never been opened.
@@ -400,14 +422,22 @@ struct WordHotKey: Codable, Equatable {
     let code: UInt32
     let modifiers: UInt32
     let label: String
-    /// 六个默认快捷键共用 ⌃⇧，避开功能键、⌘ 数字和浏览器常见组合。只在用户没保存过时使用。
-    static var defaultModifiers: UInt32 { UInt32(controlKey | shiftKey) }
-    static let next = WordHotKey(code: UInt32(kVK_ANSI_N), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ N")
-    static let previous = WordHotKey(code: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ P")
-    static let meaning = WordHotKey(code: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ M")
-    static let forgot = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ 1")
-    static let uncertain = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ 2")
-    static let known = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: UInt32(controlKey | shiftKey), label: "⌃ ⇧ 3")
+    /// 默认只用 Option，避开 Control+Shift。按键用键码注册，避免 Option 打出特殊字符。
+    static var defaultModifiers: UInt32 { UInt32(optionKey) }
+    static let next = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: UInt32(optionKey), label: "⌥ 3")
+    static let previous = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: UInt32(optionKey), label: "⌥ 2")
+    static let meaning = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: UInt32(optionKey), label: "⌥ 1")
+    static let forgot = WordHotKey(code: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey), label: "⌥ Q")
+    static let uncertain = WordHotKey(code: UInt32(kVK_ANSI_W), modifiers: UInt32(optionKey), label: "⌥ W")
+    static let known = WordHotKey(code: UInt32(kVK_ANSI_E), modifiers: UInt32(optionKey), label: "⌥ E")
+    /// 0.9.8 及更早写进偏好的默认组合。只有和这些完全一致时才换成现在的 Option 默认。
+    static let legacyChord = UInt32(controlKey | shiftKey)
+    static let legacyNext = WordHotKey(code: UInt32(kVK_ANSI_N), modifiers: legacyChord, label: "⌃ ⇧ N")
+    static let legacyPrevious = WordHotKey(code: UInt32(kVK_ANSI_P), modifiers: legacyChord, label: "⌃ ⇧ P")
+    static let legacyMeaning = WordHotKey(code: UInt32(kVK_ANSI_M), modifiers: legacyChord, label: "⌃ ⇧ M")
+    static let legacyForgot = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: legacyChord, label: "⌃ ⇧ 1")
+    static let legacyUncertain = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: legacyChord, label: "⌃ ⇧ 2")
+    static let legacyKnown = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: legacyChord, label: "⌃ ⇧ 3")
     static let keyNames: [UInt32: String] = [
         UInt32(kVK_F1): "F1", UInt32(kVK_F2): "F2", UInt32(kVK_F3): "F3", UInt32(kVK_F4): "F4",
         UInt32(kVK_F5): "F5", UInt32(kVK_F6): "F6", UInt32(kVK_F7): "F7", UInt32(kVK_F8): "F8",
@@ -450,7 +480,7 @@ struct WordHotKey: Codable, Equatable {
 
     var keyText: String? { Self.keyNames[code] }
 
-    /// Words first, symbols in parentheses: Control + Shift + N（⌃⇧N）.
+    /// Words first, symbols in parentheses: Option + Q（⌥Q）.
     var displayLabel: String {
         guard let key = keyText else {
             return label.unicodeScalars.contains(where: { (0xE000...0xF8FF).contains($0.value) })
@@ -508,8 +538,21 @@ private enum LearnerDefaults {
         return ["system", "light", "dark"].contains(saved) ? saved : "system"
     }
 
-    static func shortcut(_ defaults: UserDefaults, key: String, fallback: WordHotKey) -> WordHotKey {
-        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? fallback
+    /// Unset keys and the old Control+Shift defaults become the Option layout. Anything the user chose is left alone, and the result is saved.
+    static func migratedShortcut(_ defaults: UserDefaults, key: String, legacy: WordHotKey, updated: WordHotKey) -> WordHotKey {
+        let resolved: WordHotKey
+        if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(WordHotKey.self, from: data) {
+            resolved = saved.matches(legacy) ? updated : saved
+        } else {
+            resolved = updated
+        }
+        if let data = defaults.data(forKey: key),
+           let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+           saved.matches(resolved), saved.label == resolved.label {
+            return resolved
+        }
+        defaults.set(try? JSONEncoder().encode(resolved), forKey: key)
+        return resolved
     }
 }
 
@@ -1085,12 +1128,12 @@ private enum LearningExport {
         statusFontSize = LearnerDefaults.resolvedStatusFontSize(defaults)
         panelWordFontSize = LearnerDefaults.resolvedPanelWordFontSize(defaults)
         accentHex = AccentRGB(hex: defaults.string(forKey: "accentHex") ?? "")?.hex ?? "#0A8552"
-        nextShortcut = LearnerDefaults.shortcut(defaults, key: "nextShortcut", fallback: .next)
-        previousShortcut = LearnerDefaults.shortcut(defaults, key: "previousShortcut", fallback: .previous)
-        meaningShortcut = LearnerDefaults.shortcut(defaults, key: "meaningShortcut", fallback: .meaning)
-        forgotShortcut = LearnerDefaults.shortcut(defaults, key: "forgotShortcut", fallback: .forgot)
-        uncertainShortcut = LearnerDefaults.shortcut(defaults, key: "uncertainShortcut", fallback: .uncertain)
-        knownShortcut = LearnerDefaults.shortcut(defaults, key: "knownShortcut", fallback: .known)
+        nextShortcut = LearnerDefaults.migratedShortcut(defaults, key: "nextShortcut", legacy: .legacyNext, updated: .next)
+        previousShortcut = LearnerDefaults.migratedShortcut(defaults, key: "previousShortcut", legacy: .legacyPrevious, updated: .previous)
+        meaningShortcut = LearnerDefaults.migratedShortcut(defaults, key: "meaningShortcut", legacy: .legacyMeaning, updated: .meaning)
+        forgotShortcut = LearnerDefaults.migratedShortcut(defaults, key: "forgotShortcut", legacy: .legacyForgot, updated: .forgot)
+        uncertainShortcut = LearnerDefaults.migratedShortcut(defaults, key: "uncertainShortcut", legacy: .legacyUncertain, updated: .uncertain)
+        knownShortcut = LearnerDefaults.migratedShortcut(defaults, key: "knownShortcut", legacy: .legacyKnown, updated: .known)
         reviews = (try? Data(contentsOf: storage.appendingPathComponent("reviews.json")))
             .flatMap { try? JSONDecoder().decode([String: ReviewState].self, from: $0) } ?? [:]
         customBooks = (try? Data(contentsOf: storage.appendingPathComponent("custom-books.json")))
@@ -1703,7 +1746,7 @@ private enum LearningExport {
         default: knownShortcut = shortcut
         }
         if onHotKeyChange?() != false {
-            hotKeyMessage = "已设置 \(["下一词", "上一词", "按住显示中文", "忘了", "模糊", "认识"][action - 1])：\(shortcut.displayLabel)"
+            hotKeyMessage = "已设置 \(["下一词", "上一词", "显示中文", "忘了", "模糊", "认识"][action - 1])：\(shortcut.displayLabel)"
             defaults.set(try? JSONEncoder().encode(shortcut), forKey: ["nextShortcut", "previousShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"][action - 1])
         } else {
             switch action {
@@ -1736,11 +1779,11 @@ private enum LearningExport {
             for (key, shortcut) in zip(WordHotKey.storageKeys, WordHotKey.allDefaults) {
                 defaults.set(try? JSONEncoder().encode(shortcut), forKey: key)
             }
-            hotKeyMessage = "已恢复默认快捷键：Control + Shift + N / P / M / 1 / 2 / 3。"
+            hotKeyMessage = "已恢复默认快捷键：Option + 1 显示中文，2 上一词，3 下一词，Q 忘了，W 模糊，E 认识。"
         } else {
             applyShortcuts(previous)
             _ = onHotKeyChange?()
-            hotKeyMessage = "默认快捷键已被占用，没能恢复。"
+            hotKeyMessage = "默认快捷键没能注册，可能被其他应用占用。请到「设置 → 快捷键」换一个。"
         }
     }
 
@@ -2392,6 +2435,10 @@ struct WordPanel: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 17).padding(.top, 8).padding(.bottom, 1)
+                Text("1 显示中文 · 2 上一词 · 3 下一词 · Q 忘了 · W 模糊 · E 认识")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 6)
             }
             footer.padding(.horizontal, 17).padding(.vertical, 11)
         }
@@ -2485,6 +2532,9 @@ struct WordPanel: View {
 
     private var study: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if model.hotKeyMessage.hasPrefix("这些快捷键没能注册") || model.hotKeyMessage.hasPrefix("默认快捷键没能注册") {
+                Text(model.hotKeyMessage).font(.caption).foregroundStyle(.orange)
+            }
             if let word {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline) {
@@ -3126,9 +3176,9 @@ struct WordPanel: View {
                     .disabled(model.shortcutsAreDefault)
             }
             Text("切换与查看").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ShortcutRow(title: "下一词", shortcut: model.nextShortcut, isDefault: model.nextShortcut.matches(.next)) { model.setShortcut($0, action: 1) } onReset: { model.resetShortcut(action: 1) }
+            ShortcutRow(title: "显示中文", shortcut: model.meaningShortcut, isDefault: model.meaningShortcut.matches(.meaning)) { model.setShortcut($0, action: 3) } onReset: { model.resetShortcut(action: 3) }
             ShortcutRow(title: "上一词", shortcut: model.previousShortcut, isDefault: model.previousShortcut.matches(.previous)) { model.setShortcut($0, action: 2) } onReset: { model.resetShortcut(action: 2) }
-            ShortcutRow(title: "按住显示中文", shortcut: model.meaningShortcut, isDefault: model.meaningShortcut.matches(.meaning)) { model.setShortcut($0, action: 3) } onReset: { model.resetShortcut(action: 3) }
+            ShortcutRow(title: "下一词", shortcut: model.nextShortcut, isDefault: model.nextShortcut.matches(.next)) { model.setShortcut($0, action: 1) } onReset: { model.resetShortcut(action: 1) }
             WordSurface.hairline.frame(height: 1)
             Text("给当前单词评分").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             ShortcutRow(title: "忘了", shortcut: model.forgotShortcut, isDefault: model.forgotShortcut.matches(.forgot)) { model.setShortcut($0, action: 4) } onReset: { model.resetShortcut(action: 4) }
@@ -3137,7 +3187,7 @@ struct WordPanel: View {
             if !model.hotKeyMessage.isEmpty { Text(model.hotKeyMessage).font(.caption).foregroundStyle(.orange) }
             Text("不必打开面板，评分快捷键会对当前状态栏单词生效。点击对应按钮再按新组合；须包含 Option、Control 或 Command。")
                 .font(.caption).foregroundStyle(.secondary)
-            Text("默认是 Control + Shift + N 下一词，P 上一词，按住 M 看中文，1 忘了、2 模糊、3 认识。改过之后，可以按「恢复默认快捷键」改回去。")
+            Text("默认是 Option + 1 显示中文，Option + 2 上一词，Option + 3 下一词，Option + Q 忘了，Option + W 模糊，Option + E 认识。面板打开且没有在输入时，也可以直接按 1、2、3、Q、W、E。显示中文在没开面板时仍是按住才在状态栏露出中文。改过之后，可以按「恢复默认快捷键」改回去。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -3319,6 +3369,7 @@ struct WordPanel: View {
             }
             Task { @MainActor in
                 if identifier.id == 3 {
+                    if !released { owner.model.revealCurrent() }
                     owner.showingStatusMeaning = !released
                     owner.updateStatus()
                 } else if !released {
@@ -3336,8 +3387,10 @@ struct WordPanel: View {
             return noErr
             }, eventTypes.count, eventTypes.baseAddress, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
-        if handlerStatus != noErr { model.hotKeyMessage = "无法监听全局快捷键（\(handlerStatus)）。" }
-        if !registerHotKeys() { model.hotKeyMessage = "快捷键注册失败，请在设置中更换。" }
+        if handlerStatus != noErr { model.hotKeyMessage = "无法监听全局快捷键（\(handlerStatus)）。请到「设置 → 快捷键」查看。" }
+        if !registerHotKeys(), model.hotKeyMessage.isEmpty {
+            model.hotKeyMessage = "快捷键注册失败，请到「设置 → 快捷键」换一个。"
+        }
         if CommandLine.arguments.contains("--hotkey-check") {
             print("HOTKEY_CHECK next=\(model.nextShortcut.displayLabel) previous=\(model.previousShortcut.displayLabel) meaning=\(model.meaningShortcut.displayLabel) forgot=\(model.forgotShortcut.displayLabel) uncertain=\(model.uncertainShortcut.displayLabel) known=\(model.knownShortcut.displayLabel) registered=\(model.hotKeyMessage.isEmpty)")
             exit(model.hotKeyMessage.isEmpty ? 0 : 2)
@@ -3454,15 +3507,26 @@ struct WordPanel: View {
             EventHotKeyID(signature: 0x45534149, id: 5), GetApplicationEventTarget(), 0, &uncertainHotKey)
         let knownStatus = RegisterEventHotKey(model.knownShortcut.code, model.knownShortcut.modifiers,
             EventHotKeyID(signature: 0x45534149, id: 6), GetApplicationEventTarget(), 0, &knownHotKey)
-        if [nextStatus, previousStatus, meaningStatus, forgotStatus, uncertainStatus, knownStatus].contains(where: { $0 != noErr }) {
+        let attempts = [
+            ("下一词 \(model.nextShortcut.displayLabel)", nextStatus),
+            ("上一词 \(model.previousShortcut.displayLabel)", previousStatus),
+            ("显示中文 \(model.meaningShortcut.displayLabel)", meaningStatus),
+            ("忘了 \(model.forgotShortcut.displayLabel)", forgotStatus),
+            ("模糊 \(model.uncertainShortcut.displayLabel)", uncertainStatus),
+            ("认识 \(model.knownShortcut.displayLabel)", knownStatus)
+        ]
+        let failed = attempts.filter { $0.1 != noErr }.map(\.0)
+        if !failed.isEmpty {
             if let nextHotKey { UnregisterEventHotKey(nextHotKey); self.nextHotKey = nil }
             if let previousHotKey { UnregisterEventHotKey(previousHotKey); self.previousHotKey = nil }
             if let meaningHotKey { UnregisterEventHotKey(meaningHotKey); self.meaningHotKey = nil }
             if let forgotHotKey { UnregisterEventHotKey(forgotHotKey); self.forgotHotKey = nil }
             if let uncertainHotKey { UnregisterEventHotKey(uncertainHotKey); self.uncertainHotKey = nil }
             if let knownHotKey { UnregisterEventHotKey(knownHotKey); self.knownHotKey = nil }
+            model.hotKeyMessage = "这些快捷键没能注册，可能被其他应用占用：\(failed.joined(separator: "、"))。请到「设置 → 快捷键」换一个。"
             return false
         }
+        if model.hotKeyMessage.hasPrefix("这些快捷键没能注册") { model.hotKeyMessage = "" }
         return true
     }
 
@@ -3596,6 +3660,23 @@ struct WordPanel: View {
                         }
                     }
                 }
+                if let action = PanelKeyPolicy.studyKeyAction(keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags,
+                    textFieldFocused: self.isEditingSearchField() || self.isCapturingHotKey(),
+                    hasMarkedText: self.fieldEditorHasMarkedText()) {
+                    if !event.isARepeat {
+                        switch action {
+                        case .revealMeaning: self.model.revealCurrent()
+                        case .previous: self.model.move(-1)
+                        case .next: self.model.move(1)
+                        case .grade(let quality):
+                            if GradeHotKeyPolicy.shouldApply(hasCurrentWord: self.model.current != nil) {
+                                self.model.grade(quality)
+                            }
+                        }
+                    }
+                    return nil
+                }
                 if event.keyCode == 53 {
                     switch PanelKeyPolicy.escapeAction(hasMarkedText: self.fieldEditorHasMarkedText(),
                         searchFieldFocused: self.isEditingSearchField(),
@@ -3658,6 +3739,12 @@ struct WordPanel: View {
         let responder = popover.contentViewController?.view.window?.firstResponder
             ?? NSApp.keyWindow?.firstResponder
         return responder is NSTextView || responder is NSTextField
+    }
+
+    private func isCapturingHotKey() -> Bool {
+        let responder = popover.contentViewController?.view.window?.firstResponder
+            ?? NSApp.keyWindow?.firstResponder
+        return responder is HotKeyCaptureButton
     }
 
     private func stopPanelMonitors() {
@@ -3889,8 +3976,12 @@ private enum StatusItemLayoutTests {
         let chord = WordHotKey.defaultModifiers
         let defaults = [WordHotKey.next, .previous, .meaning, .forgot, .uncertain, .known]
         guard defaults.allSatisfy({ $0.modifiers == chord }), Set(defaults.map(\.code)).count == 6 else { return fail("hotkey chord") }
-        guard WordHotKey.next.displayLabel == "Control + Shift + N（⌃⇧N）",
-              WordHotKey.known.displayLabel == "Control + Shift + 3（⌃⇧3）" else { return fail("hotkey label \(WordHotKey.next.displayLabel)") }
+        guard WordHotKey.next.displayLabel == "Option + 3（⌥3）",
+              WordHotKey.previous.displayLabel == "Option + 2（⌥2）",
+              WordHotKey.meaning.displayLabel == "Option + 1（⌥1）",
+              WordHotKey.forgot.displayLabel == "Option + Q（⌥Q）",
+              WordHotKey.uncertain.displayLabel == "Option + W（⌥W）",
+              WordHotKey.known.displayLabel == "Option + E（⌥E）" else { return fail("hotkey label \(WordHotKey.next.displayLabel)") }
         guard WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10").displayLabel == "Option + F10（⌥F10）" else { return fail("option label") }
         let custom = WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10")
         guard let data = try? JSONEncoder().encode(custom) else { return fail("encode hotkey") }
@@ -3932,7 +4023,49 @@ private enum StatusItemLayoutTests {
         guard keptModel.nextShortcut.matches(custom) else { return fail("custom hotkey not kept") }
         keptModel.onHotKeyChange = { false }
         keptModel.resetShortcuts()
-        guard keptModel.nextShortcut.matches(custom), keptModel.hotKeyMessage.contains("占用") else { return fail("failed reset was not rolled back") }
+        guard keptModel.nextShortcut.matches(custom), keptModel.hotKeyMessage.contains("没能注册") else { return fail("failed reset was not rolled back") }
+        let legacyName = "esai-wordbar-legacy-\(UUID().uuidString)"
+        guard let legacyDefaults = suite(legacyName) else { return fail("legacy defaults") }
+        defer { legacyDefaults.removePersistentDomain(forName: legacyName) }
+        let legacyKeys = [
+            ("nextShortcut", WordHotKey.legacyNext),
+            ("previousShortcut", WordHotKey.legacyPrevious),
+            ("meaningShortcut", WordHotKey.legacyMeaning),
+            ("forgotShortcut", WordHotKey.legacyForgot),
+            ("uncertainShortcut", WordHotKey.legacyUncertain),
+            ("knownShortcut", WordHotKey.legacyKnown)
+        ]
+        for (key, hotkey) in legacyKeys {
+            guard let data = try? JSONEncoder().encode(hotkey) else { return fail("encode legacy") }
+            legacyDefaults.set(data, forKey: key)
+        }
+        legacyDefaults.set(try? JSONEncoder().encode(custom), forKey: "previousShortcut")
+        let migrated = WordModel(storage: folder, defaults: legacyDefaults)
+        guard migrated.nextShortcut.matches(.next),
+              migrated.meaningShortcut.matches(.meaning),
+              migrated.forgotShortcut.matches(.forgot),
+              migrated.uncertainShortcut.matches(.uncertain),
+              migrated.knownShortcut.matches(.known) else { return fail("old defaults were not migrated") }
+        guard migrated.previousShortcut.matches(custom) else { return fail("custom hotkey was migrated") }
+        for (key, want) in zip(["nextShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"],
+                               [WordHotKey.next, .meaning, .forgot, .uncertain, .known]) {
+            guard let data = legacyDefaults.data(forKey: key),
+                  let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+                  saved.matches(want) else { return fail("migrated hotkey was not saved \(key)") }
+        }
+        guard let keptPrevious = legacyDefaults.data(forKey: "previousShortcut"),
+              let savedPrevious = try? JSONDecoder().decode(WordHotKey.self, from: keptPrevious),
+              savedPrevious.matches(custom) else { return fail("custom hotkey was overwritten") }
+        guard PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(0),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_W), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(1),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_E), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(2),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_1), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .revealMeaning,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_2), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .previous,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_3), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .next,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [.option], textFieldFocused: false, hasMarkedText: false) == nil,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [], textFieldFocused: true, hasMarkedText: false) == nil,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_E), modifierFlags: [], textFieldFocused: false, hasMarkedText: true) == nil
+        else { return fail("panel study keys") }
         return true
     }
 
@@ -4086,8 +4219,9 @@ private enum StatusItemLayoutTests {
         guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
               let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
         let releases = ReleaseNotes.parse(text)
-        guard releases.first?.version == "0.9.8" else { return fail("changelog newest") }
-        guard releases.contains(where: { $0.version == "0.9.7" }),
+        guard releases.first?.version == "0.9.9" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.8" }),
+              releases.contains(where: { $0.version == "0.9.7" }),
               releases.contains(where: { $0.version == "0.9.6" }),
               releases.contains(where: { $0.version == "0.9.5" }),
               releases.contains(where: { $0.version == "0.8.0" }),
@@ -4097,15 +4231,17 @@ private enum StatusItemLayoutTests {
             return fail("changelog not newest first")
         }
         let current = releases[0].lines.joined()
-        guard current.contains("恢复默认"), current.contains("Control") else { return fail("0.9.8 notes") }
+        guard current.contains("Option"), current.contains("Q") else { return fail("0.9.9 notes") }
+        let notes098 = releases.first { $0.version == "0.9.8" }?.lines.joined() ?? ""
+        guard notes098.contains("恢复默认") else { return fail("0.9.8 notes") }
         let notes097 = releases.first { $0.version == "0.9.7" }?.lines.joined() ?? ""
         guard notes097.contains("继续背") else { return fail("0.9.7 notes") }
         let previous = releases.first { $0.version == "0.9.6" }?.lines.joined() ?? ""
         guard previous.contains("打乱"), previous.contains("导出"), previous.contains("更新日志"),
               previous.contains("Control") else { return fail("0.9.6 notes") }
-        guard ReleaseNotes.shouldPrompt(current: "0.9.8", seen: nil, releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.8", seen: "0.9.7", releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.8", seen: "0.9.8", releases: releases) == false,
+        guard ReleaseNotes.shouldPrompt(current: "0.9.9", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.9", seen: "0.9.8", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.9", seen: "0.9.9", releases: releases) == false,
               ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
         let name = "esai-wordbar-notes-\(UUID().uuidString)"
         guard let defaults = suite(name) else { return fail("notes defaults") }
@@ -4113,9 +4249,9 @@ private enum StatusItemLayoutTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = WordModel(storage: folder, defaults: defaults)
-        guard model.appVersion == "0.9.8", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("恢复默认") }) else { return fail("first launch prompt") }
+        guard model.appVersion == "0.9.9", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("Option") }) else { return fail("first launch prompt") }
         model.dismissWhatsNew()
-        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.8" else { return fail("dismiss prompt") }
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.9" else { return fail("dismiss prompt") }
         let again = WordModel(storage: folder, defaults: defaults)
         guard again.showWhatsNew == false else { return fail("prompt shown twice") }
         return true
