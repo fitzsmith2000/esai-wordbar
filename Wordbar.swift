@@ -346,18 +346,28 @@ private struct WordFooterAction: View {
 private struct WordGradeAction: View {
     let title: String
     let shortcut: String
+    var hint: String? = nil
     let hoverColor: Color
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(hovered ? hoverColor : Color.secondary)
-                .padding(.horizontal, 13).padding(.vertical, 6)
-                .background(hovered ? hoverColor.opacity(0.10) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hovered ? hoverColor : Color.secondary)
+                if let hint {
+                    Text(hint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 6)
+            .background(hovered ? hoverColor.opacity(0.10) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(shortcut)
@@ -1529,6 +1539,7 @@ private enum LearningExport {
     func replayOnboarding() {
         drill = PracticeDrill()
         onboardingStep = 1
+        page = "study"
         onboardingVisible = true
         onPresentOnboarding?()
     }
@@ -2540,137 +2551,6 @@ private struct ScrollBackgroundClear: ViewModifier {
     }
 }
 
-private struct OnboardingView: View {
-    @ObservedObject var model: WordModel
-    private var accent: Color { Color(red: 0.04, green: 0.52, blue: 0.32) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(title).font(.title.weight(.bold))
-                Spacer()
-                Button("跳过") { model.finishOnboarding() }
-                    .buttonStyle(.bordered).controlSize(.large)
-            }
-            switch model.onboardingStep {
-            case 1: bookStep
-            case 2: practiceStep
-            default: doneStep
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(22)
-        .frame(width: 420, height: 540, alignment: .topLeading)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .tint(accent)
-    }
-
-    private var title: String {
-        switch model.onboardingStep {
-        case 1: return "选一本词书"
-        case 2: return "试一下"
-        default: return "好了！"
-        }
-    }
-
-    private var bookStep: some View {
-        VStack(spacing: 10) {
-            ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
-                Button { model.chooseOnboardingBook(book.id) } label: {
-                    Text(book.title).font(.title2.weight(.semibold))
-                        .frame(maxWidth: .infinity).padding(.vertical, 16)
-                        .background(book.id == "core" ? accent.opacity(0.14) : Color.primary.opacity(0.04),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(book.id == "core" ? accent : Color.clear, lineWidth: 3))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var practiceStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(model.practiceWord?.w ?? "word")
-                .font(.system(size: 40, weight: .medium))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if model.drill.revealed {
-                Text(model.practiceWord?.senses.first?.zh ?? "中文")
-                    .font(.title2.weight(.semibold)).foregroundStyle(accent)
-            }
-            if let hint = model.drill.hint {
-                Text(hint).font(.title3.weight(.semibold)).foregroundStyle(accent)
-            }
-            Button { model.practice(.reveal) } label: {
-                Text("Option + 1  看中文").font(.title3.weight(.bold))
-                    .frame(maxWidth: .infinity).frame(height: 64)
-                    .foregroundStyle(accent)
-                    .background(accent.opacity(model.drill.pulseReveal ? 0.28 : 0.10),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(accent, lineWidth: model.drill.pulseReveal ? 4 : 1))
-            }
-            .buttonStyle(.plain)
-            HStack(spacing: 8) {
-                practiceKey("Q", "忘了", Color(red: 0.84, green: 0.22, blue: 0.18))
-                practiceKey("W", "模糊", Color(red: 0.72, green: 0.48, blue: 0.02))
-                practiceKey("E", "认识", accent)
-            }
-        }
-    }
-
-    private func practiceKey(_ key: String, _ name: String, _ tint: Color) -> some View {
-        Button { model.practice(.grade) } label: {
-            VStack(spacing: 4) {
-                Text(key).font(.system(size: 28, weight: .bold))
-                Text(name).font(.headline)
-            }
-            .frame(maxWidth: .infinity).frame(height: 84)
-            .foregroundStyle(tint)
-            .background(tint.opacity(model.drill.pulseGrades ? 0.28 : 0.10),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(tint, lineWidth: model.drill.pulseGrades ? 4 : 1))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var doneStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            menuBarPicture
-            Text("平时点这里背单词，快捷键在任何软件里都能用")
-                .font(.title3.weight(.semibold))
-            Button("开始") { model.finishOnboarding() }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-                .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var menuBarPicture: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(model.practiceWord?.w ?? "word")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(Capsule().fill(Color.white))
-                    .foregroundStyle(.black)
-                Spacer()
-                Image(systemName: "wifi")
-                Image(systemName: "battery.100")
-                Text("9:41").font(.system(size: 12, weight: .semibold))
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(Color(white: 0.90))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            Image(systemName: "arrow.up")
-                .font(.system(size: 28, weight: .bold))
-                .foregroundStyle(accent)
-                .padding(.leading, 36)
-        }
-    }
-}
-
 struct WordPanel: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -2690,14 +2570,15 @@ struct WordPanel: View {
             if model.page == "settings" {
                 settingsTabs.padding(.horizontal, 17).padding(.top, 12).padding(.bottom, 4)
             }
-            if model.showWhatsNew && !model.whatsNewLines.isEmpty {
+            if !model.onboardingVisible && model.showWhatsNew && !model.whatsNewLines.isEmpty {
                 whatsNewBanner.padding(.horizontal, 17).padding(.top, 10)
-            } else if let tip = model.coachTip {
+            } else if !model.onboardingVisible, let tip = model.coachTip {
                 coachTipBanner(tip).padding(.horizontal, 17).padding(.top, 10)
             }
             ScrollView {
                 Group {
-                    if model.page == "study" { study }
+                    if model.onboardingVisible { onboardingContent }
+                    else if model.page == "study" { study }
                     else if model.page == "search" { search }
                     else if model.page == "changelog" { changelogPage }
                     else { settingsContent }
@@ -2708,9 +2589,26 @@ struct WordPanel: View {
             }
             .modifier(ScrollBackgroundClear())
             .background(Color.clear)
-            .id("\(model.page)-\(settingsTab)-\(model.current?.id ?? "")")
+            .id("\(model.onboardingVisible ? "guide-\(model.onboardingStep)" : model.page)-\(settingsTab)-\(model.current?.id ?? "")")
             WordSurface.hairline.frame(height: 1)
-            if model.page == "study" && model.revealed && word != nil {
+            if model.onboardingVisible && model.onboardingStep == 2 {
+                HStack(spacing: 4) {
+                    WordGradeAction(title: "忘了", shortcut: "Q", hint: "Q", hoverColor: .orange) { model.practice(.grade) }
+                    WordGradeAction(title: "模糊", shortcut: "W", hint: "W", hoverColor: .blue) { model.practice(.grade) }
+                    WordGradeAction(title: "认识", shortcut: "E", hint: "E", hoverColor: accent) { model.practice(.grade) }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 17).padding(.top, 8).padding(.bottom, 1)
+                if model.drill.pulseGrades, let hint = model.drill.hint {
+                    Text(hint).font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.bottom, 4)
+                }
+            } else if model.onboardingVisible && model.onboardingStep == 3 {
+                Button("开始") { model.finishOnboarding() }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 17).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if model.page == "study" && model.revealed && word != nil {
                 HStack(spacing: 4) {
                     WordGradeAction(title: "忘了", shortcut: model.forgotShortcut.displayLabel,
                         hoverColor: .orange) { model.grade(0) }
@@ -2760,7 +2658,11 @@ struct WordPanel: View {
                     }
                     Text("esai单词").font(.title3.weight(.semibold))
                     Spacer(minLength: 8)
-                    if model.page == "study" {
+                    if model.onboardingVisible {
+                        onboardingSteps
+                        Button("跳过") { model.finishOnboarding() }
+                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    } else if model.page == "study" {
                         Button {
                             settingsTab = "books"
                             bookTab = "mine"
@@ -2788,14 +2690,14 @@ struct WordPanel: View {
                     Spacer()
                 }
             }
-            if model.page == "study" || model.page == "search" {
+            if !model.onboardingVisible && (model.page == "study" || model.page == "search") {
                 EsaiSearchBar(text: model.searchQuery, focusToken: model.searchFocusToken) { query in
                     model.updateSearchQuery(query)
                 } onSubmit: {
                     if let first = model.searchMatches.first { model.selectSearchWord(first) }
                 }
             }
-            if model.page == "study" && word != nil {
+            if !model.onboardingVisible && model.page == "study" && word != nil {
                 HStack(spacing: 7) {
                     Text("学习中").font(.caption.weight(.semibold)).foregroundStyle(accent)
                         .padding(.horizontal, 7).padding(.vertical, 3)
@@ -2814,6 +2716,90 @@ struct WordPanel: View {
                     }
                 }
                 .frame(height: 4)
+            }
+        }
+    }
+
+    private var onboardingSteps: some View {
+        HStack(spacing: 5) {
+            ForEach(1...3, id: \.self) { step in
+                Circle()
+                    .fill(step == model.onboardingStep ? accent : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .accessibilityLabel("第 \(model.onboardingStep) 步，共 3 步")
+    }
+
+    private var onboardingContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch model.onboardingStep {
+            case 1:
+                Text("选一本词书").font(.headline)
+                ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
+                    Button { model.chooseOnboardingBook(book.id) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
+                                .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
+                            Text(book.title).font(.callout.weight(.semibold))
+                            Spacer()
+                            Text("\(book.count) 词").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(11)
+                    .wordCard(raised: model.selectedBookID == book.id)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                        model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
+                }
+            case 2:
+                if let word = model.practiceWord {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(word.w).font(.system(size: model.panelWordFontSize, weight: .medium))
+                            .minimumScaleFactor(0.75).lineLimit(1)
+                        HStack(spacing: 8) {
+                            Text("英 \(word.uk)  美 \(word.us)")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if !word.cefr.isEmpty {
+                                Text(word.cefr).font(.caption2.weight(.medium)).foregroundStyle(accent)
+                            }
+                        }
+                    }
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .wordCard()
+                    if model.drill.revealed {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("词书释义").font(.headline)
+                            Text(word.senses.first.map { "\($0.pos) \($0.zh)" } ?? "中文")
+                                .font(.callout)
+                        }
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                        .wordCard(raised: false)
+                    }
+                    Button { model.practice(.reveal) } label: {
+                        Text("⌥ 1 看中文")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(model.drill.pulseReveal ? accent : Color.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.primary.opacity(model.drill.pulseReveal ? 0.10 : 0.06),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    if model.drill.pulseReveal, let hint = model.drill.hint {
+                        Text(hint).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            default:
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.top, 3)
+                    Text("平时点这里背单词，快捷键在任何软件里都能用")
+                        .font(.callout)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .wordCard(raised: false)
             }
         }
     }
@@ -3562,7 +3548,7 @@ struct WordPanel: View {
     }
 }
 
-@MainActor final class WordbarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+@MainActor final class WordbarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = WordModel()
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
@@ -3579,9 +3565,6 @@ struct WordPanel: View {
     private var timer: Timer?
     private var dayTimer: Timer?
     private var previewWindow: NSWindow?
-    private var onboardingWindow: NSWindow?
-    private var onboardingMonitor: Any?
-    private var onboardingSnapshot = false
     private var localPanelMonitor: Any?
     private var globalPanelMonitor: Any?
     private var panelResignObserver: NSObjectProtocol?
@@ -3596,6 +3579,19 @@ struct WordPanel: View {
                self.model.page == "study", !self.model.revealed {
                 self.model.revealCurrent()
             }
+        }
+        if let path = CommandLine.arguments.first(where: { $0.hasPrefix("--panel-shot=") })
+            .map({ String($0.split(separator: "=", maxSplits: 1).last ?? "") }), !path.isEmpty {
+            model.dismissWhatsNew()
+            openSnapshotWindow(path: path)
+            return
+        }
+        if let shot = Self.onboardingShot() {
+            model.dismissWhatsNew()
+            model.onboardingVisible = true
+            model.onboardingStep = shot.screen
+            openSnapshotWindow(path: shot.path)
+            return
         }
         let snapshotPath = CommandLine.arguments.first(where: { $0.hasPrefix("--snapshot=") })
             .map { String($0.split(separator: "=", maxSplits: 1).last ?? "") }
@@ -3657,8 +3653,10 @@ struct WordPanel: View {
         model.onHotKeyChange = { [weak self] in self?.registerHotKeys() ?? false }
         model.onStatusFontChange = { [weak self] in self?.applyStatusFont() }
         model.onGrade = { [weak self] quality in self?.showGradeFeedback(quality) }
-        model.onPresentOnboarding = { [weak self] in self?.presentOnboarding() }
-        model.onDismissOnboarding = { [weak self] in self?.closeOnboarding() }
+        model.onPresentOnboarding = { [weak self] in
+            guard let self, !self.popover.isShown else { return }
+            self.togglePopover()
+        }
         applyAppearance()
         updateStatus()
         scheduleTimer()
@@ -3739,13 +3737,12 @@ struct WordPanel: View {
             }
         } else if CommandLine.arguments.contains("--show-panel") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.togglePopover() }
-        } else if let shot = Self.onboardingShot() {
-            model.onboardingStep = shot.screen
-            model.onboardingVisible = true
-            presentOnboarding(snapshotPath: shot.path)
         } else if model.shouldShowOnboarding {
+            model.onboardingStep = 1
             model.onboardingVisible = true
-            presentOnboarding()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.togglePopover()
+            }
         }
     }
 
@@ -3755,67 +3752,6 @@ struct WordPanel: View {
               let screen = Int(CommandLine.arguments[index + 1]),
               (1...3).contains(screen) else { return nil }
         return (screen, CommandLine.arguments[index + 2])
-    }
-
-    private func presentOnboarding(snapshotPath: String? = nil) {
-        onboardingSnapshot = snapshotPath != nil
-        let window = onboardingWindow ?? NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 540),
-            styleMask: [.titled, .closable, .fullSizeContentView],
-            backing: .buffered, defer: false)
-        window.title = "新手引导"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-        window.backgroundColor = .windowBackgroundColor
-        window.level = .floating
-        window.delegate = self
-        window.contentViewController = NSHostingController(rootView: OnboardingView(model: model))
-        window.center()
-        onboardingWindow = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        if onboardingMonitor == nil {
-            onboardingMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.onboardingWindow?.isKeyWindow == true, self.model.onboardingStep == 2 else { return event }
-                if !event.isARepeat { self.handleOnboardingKey(event) }
-                return nil
-            }
-        }
-        guard let snapshotPath else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-            guard let self else { return }
-            WordbarDelegate.writeSnapshot(of: window, to: snapshotPath)
-            let renderer = ImageRenderer(content: OnboardingView(model: self.model).frame(width: 420, height: 540))
-            renderer.scale = 2
-            if let image = renderer.nsImage, let tiff = image.tiffRepresentation,
-               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: snapshotPath + ".render.png"))
-                print("ONBOARDING_RENDER \(snapshotPath).render.png")
-            }
-            NSApp.terminate(nil)
-        }
-    }
-
-    private func closeOnboarding() {
-        if let onboardingMonitor {
-            NSEvent.removeMonitor(onboardingMonitor)
-            self.onboardingMonitor = nil
-        }
-        let window = onboardingWindow
-        onboardingWindow = nil
-        window?.close()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === onboardingWindow else { return }
-        if onboardingSnapshot { return }
-        onboardingWindow = nil
-        if let onboardingMonitor {
-            NSEvent.removeMonitor(onboardingMonitor)
-            self.onboardingMonitor = nil
-        }
-        model.finishOnboarding()
     }
 
     private func handleOnboardingKey(_ event: NSEvent) {
@@ -4044,6 +3980,10 @@ struct WordPanel: View {
         localPanelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
             if event.type == .keyDown {
+                if self.model.onboardingVisible && self.model.onboardingStep == 2 {
+                    if !event.isARepeat { self.handleOnboardingKey(event) }
+                    return nil
+                }
                 if event.keyCode == 36 || event.keyCode == 76 {
                     if PanelKeyPolicy.shouldContinueOnReturn(page: self.model.page,
                         hasCurrentWord: self.model.current != nil,
@@ -4093,7 +4033,7 @@ struct WordPanel: View {
                         return nil
                     }
                 }
-                if ["study", "search"].contains(self.model.page),
+                if !self.model.onboardingVisible, ["study", "search"].contains(self.model.page),
                    event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                    PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: self.fieldEditorHasMarkedText(),
                        textFieldFocused: self.isEditingSearchField()) {
