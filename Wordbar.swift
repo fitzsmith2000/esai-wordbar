@@ -429,14 +429,47 @@ struct WordHotKey: Codable, Equatable {
         UInt32(kVK_ANSI_KeypadDecimal): "小键盘 .", UInt32(kVK_ANSI_KeypadPlus): "小键盘 +",
         UInt32(kVK_ANSI_KeypadMinus): "小键盘 −", UInt32(kVK_ANSI_KeypadMultiply): "小键盘 ×",
         UInt32(kVK_ANSI_KeypadDivide): "小键盘 ÷", UInt32(kVK_ANSI_KeypadEquals): "小键盘 =",
-        UInt32(kVK_ANSI_KeypadClear): "小键盘 Clear"
+        UInt32(kVK_ANSI_KeypadClear): "小键盘 Clear",
+        UInt32(kVK_ANSI_A): "A", UInt32(kVK_ANSI_B): "B", UInt32(kVK_ANSI_C): "C", UInt32(kVK_ANSI_D): "D",
+        UInt32(kVK_ANSI_E): "E", UInt32(kVK_ANSI_F): "F", UInt32(kVK_ANSI_G): "G", UInt32(kVK_ANSI_H): "H",
+        UInt32(kVK_ANSI_I): "I", UInt32(kVK_ANSI_J): "J", UInt32(kVK_ANSI_K): "K", UInt32(kVK_ANSI_L): "L",
+        UInt32(kVK_ANSI_M): "M", UInt32(kVK_ANSI_N): "N", UInt32(kVK_ANSI_O): "O", UInt32(kVK_ANSI_P): "P",
+        UInt32(kVK_ANSI_Q): "Q", UInt32(kVK_ANSI_R): "R", UInt32(kVK_ANSI_S): "S", UInt32(kVK_ANSI_T): "T",
+        UInt32(kVK_ANSI_U): "U", UInt32(kVK_ANSI_V): "V", UInt32(kVK_ANSI_W): "W", UInt32(kVK_ANSI_X): "X",
+        UInt32(kVK_ANSI_Y): "Y", UInt32(kVK_ANSI_Z): "Z",
+        UInt32(kVK_ANSI_0): "0", UInt32(kVK_ANSI_1): "1", UInt32(kVK_ANSI_2): "2", UInt32(kVK_ANSI_3): "3",
+        UInt32(kVK_ANSI_4): "4", UInt32(kVK_ANSI_5): "5", UInt32(kVK_ANSI_6): "6", UInt32(kVK_ANSI_7): "7",
+        UInt32(kVK_ANSI_8): "8", UInt32(kVK_ANSI_9): "9",
+        UInt32(kVK_ANSI_Equal): "=", UInt32(kVK_ANSI_Minus): "-", UInt32(kVK_ANSI_RightBracket): "]",
+        UInt32(kVK_ANSI_LeftBracket): "[", UInt32(kVK_ANSI_Quote): "'", UInt32(kVK_ANSI_Semicolon): ";",
+        UInt32(kVK_ANSI_Backslash): "\\", UInt32(kVK_ANSI_Comma): ",", UInt32(kVK_ANSI_Slash): "/",
+        UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Grave): "`"
     ]
+    static let allDefaults: [WordHotKey] = [next, previous, meaning, forgot, uncertain, known]
+    fileprivate static let storageKeys = ["nextShortcut", "previousShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"]
+
+    var keyText: String? { Self.keyNames[code] }
+
+    /// Words first, symbols in parentheses: Control + Shift + N（⌃⇧N）.
     var displayLabel: String {
-        guard let key = Self.keyNames[code] else {
+        guard let key = keyText else {
             return label.unicodeScalars.contains(where: { (0xE000...0xF8FF).contains($0.value) })
                 ? "未识别按键，请重新录制" : label
         }
-        return "\(modifiers & UInt32(controlKey) != 0 ? "⌃ " : "")\(modifiers & UInt32(optionKey) != 0 ? "⌥ " : "")\(modifiers & UInt32(shiftKey) != 0 ? "⇧ " : "")\(modifiers & UInt32(cmdKey) != 0 ? "⌘ " : "")\(key)"
+        var words: [String] = []
+        var symbols = ""
+        if modifiers & UInt32(controlKey) != 0 { words.append("Control"); symbols += "⌃" }
+        if modifiers & UInt32(optionKey) != 0 { words.append("Option"); symbols += "⌥" }
+        if modifiers & UInt32(shiftKey) != 0 { words.append("Shift"); symbols += "⇧" }
+        if modifiers & UInt32(cmdKey) != 0 { words.append("Command"); symbols += "⌘" }
+        words.append(key)
+        let spoken = words.joined(separator: " + ")
+        guard !symbols.isEmpty else { return spoken }
+        return "\(spoken)（\(symbols)\(key)）"
+    }
+
+    func matches(_ other: WordHotKey) -> Bool {
+        code == other.code && modifiers == other.modifiers
     }
 }
 
@@ -1686,6 +1719,40 @@ private enum LearningExport {
         }
     }
 
+    var shortcutsAreDefault: Bool {
+        zip([nextShortcut, previousShortcut, meaningShortcut, forgotShortcut, uncertainShortcut, knownShortcut], WordHotKey.allDefaults)
+            .allSatisfy { $0.matches($1) }
+    }
+
+    func resetShortcut(action: Int) {
+        guard WordHotKey.allDefaults.indices.contains(action - 1) else { return }
+        setShortcut(WordHotKey.allDefaults[action - 1], action: action)
+    }
+
+    func resetShortcuts() {
+        let previous = [nextShortcut, previousShortcut, meaningShortcut, forgotShortcut, uncertainShortcut, knownShortcut]
+        applyShortcuts(WordHotKey.allDefaults)
+        if onHotKeyChange?() != false {
+            for (key, shortcut) in zip(WordHotKey.storageKeys, WordHotKey.allDefaults) {
+                defaults.set(try? JSONEncoder().encode(shortcut), forKey: key)
+            }
+            hotKeyMessage = "已恢复默认快捷键：Control + Shift + N / P / M / 1 / 2 / 3。"
+        } else {
+            applyShortcuts(previous)
+            _ = onHotKeyChange?()
+            hotKeyMessage = "默认快捷键已被占用，没能恢复。"
+        }
+    }
+
+    private func applyShortcuts(_ shortcuts: [WordHotKey]) {
+        nextShortcut = shortcuts[0]
+        previousShortcut = shortcuts[1]
+        meaningShortcut = shortcuts[2]
+        forgotShortcut = shortcuts[3]
+        uncertainShortcut = shortcuts[4]
+        knownShortcut = shortcuts[5]
+    }
+
     func loadCollins(_ searchedWord: String? = nil) {
         guard let word = searchedWord ?? current?.w else { return }
         collinsHTML = ""
@@ -1886,6 +1953,9 @@ private struct HotKeyRecorder: NSViewRepresentable {
     }
     func updateNSView(_ button: HotKeyCaptureButton, context: Context) {
         button.title = shortcut.displayLabel
+        button.font = .systemFont(ofSize: 11)
+        button.lineBreakMode = .byTruncatingTail
+        button.toolTip = shortcut.displayLabel
         button.setAccessibilityLabel("\(title)：\(shortcut.displayLabel)")
         button.onCapture = onCapture
     }
@@ -1902,14 +1972,22 @@ private struct HotKeyRecorder: NSViewRepresentable {
 private struct ShortcutRow: View {
     let title: String
     let shortcut: WordHotKey
+    let isDefault: Bool
     let onCapture: (WordHotKey) -> Void
+    let onReset: () -> Void
 
     var body: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(title).font(.callout.weight(.medium))
-            Spacer()
+            Spacer(minLength: 8)
+            if !isDefault {
+                Button("恢复") { onReset() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .help("把这项改回默认")
+            }
             HotKeyRecorder(title: title, shortcut: shortcut, onCapture: onCapture)
-                .frame(width: 128, height: 26)
+                .frame(width: 196, height: 26)
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .wordCard(raised: false)
@@ -3039,20 +3117,27 @@ struct WordPanel: View {
 
     private var shortcutSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("快捷键").font(.headline)
+            HStack {
+                Text("快捷键").font(.headline)
+                Spacer()
+                Button("恢复默认快捷键") { model.resetShortcuts() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.shortcutsAreDefault)
+            }
             Text("切换与查看").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ShortcutRow(title: "下一词", shortcut: model.nextShortcut) { model.setShortcut($0, action: 1) }
-            ShortcutRow(title: "上一词", shortcut: model.previousShortcut) { model.setShortcut($0, action: 2) }
-            ShortcutRow(title: "按住显示中文", shortcut: model.meaningShortcut) { model.setShortcut($0, action: 3) }
+            ShortcutRow(title: "下一词", shortcut: model.nextShortcut, isDefault: model.nextShortcut.matches(.next)) { model.setShortcut($0, action: 1) } onReset: { model.resetShortcut(action: 1) }
+            ShortcutRow(title: "上一词", shortcut: model.previousShortcut, isDefault: model.previousShortcut.matches(.previous)) { model.setShortcut($0, action: 2) } onReset: { model.resetShortcut(action: 2) }
+            ShortcutRow(title: "按住显示中文", shortcut: model.meaningShortcut, isDefault: model.meaningShortcut.matches(.meaning)) { model.setShortcut($0, action: 3) } onReset: { model.resetShortcut(action: 3) }
             WordSurface.hairline.frame(height: 1)
             Text("给当前单词评分").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ShortcutRow(title: "忘了", shortcut: model.forgotShortcut) { model.setShortcut($0, action: 4) }
-            ShortcutRow(title: "模糊", shortcut: model.uncertainShortcut) { model.setShortcut($0, action: 5) }
-            ShortcutRow(title: "认识", shortcut: model.knownShortcut) { model.setShortcut($0, action: 6) }
+            ShortcutRow(title: "忘了", shortcut: model.forgotShortcut, isDefault: model.forgotShortcut.matches(.forgot)) { model.setShortcut($0, action: 4) } onReset: { model.resetShortcut(action: 4) }
+            ShortcutRow(title: "模糊", shortcut: model.uncertainShortcut, isDefault: model.uncertainShortcut.matches(.uncertain)) { model.setShortcut($0, action: 5) } onReset: { model.resetShortcut(action: 5) }
+            ShortcutRow(title: "认识", shortcut: model.knownShortcut, isDefault: model.knownShortcut.matches(.known)) { model.setShortcut($0, action: 6) } onReset: { model.resetShortcut(action: 6) }
             if !model.hotKeyMessage.isEmpty { Text(model.hotKeyMessage).font(.caption).foregroundStyle(.orange) }
-            Text("不必打开面板，评分快捷键会对当前状态栏单词生效。点击对应按钮再按新组合；须包含 ⌥、⌃ 或 ⌘。")
+            Text("不必打开面板，评分快捷键会对当前状态栏单词生效。点击对应按钮再按新组合；须包含 Option、Control 或 Command。")
                 .font(.caption).foregroundStyle(.secondary)
-            Text("还没录制过时，六个默认键都是 ⌃⇧：N 下一词，P 上一词，按住 M 看中文，1 忘了、2 模糊、3 认识。已经保存的快捷键不会被改掉。")
+            Text("默认是 Control + Shift + N 下一词，P 上一词，按住 M 看中文，1 忘了、2 模糊、3 认识。改过之后，可以按「恢复默认快捷键」改回去。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -3804,7 +3889,9 @@ private enum StatusItemLayoutTests {
         let chord = WordHotKey.defaultModifiers
         let defaults = [WordHotKey.next, .previous, .meaning, .forgot, .uncertain, .known]
         guard defaults.allSatisfy({ $0.modifiers == chord }), Set(defaults.map(\.code)).count == 6 else { return fail("hotkey chord") }
-        guard WordHotKey.next.label == "⌃ ⇧ N", WordHotKey.known.label == "⌃ ⇧ 3" else { return fail("hotkey label") }
+        guard WordHotKey.next.displayLabel == "Control + Shift + N（⌃⇧N）",
+              WordHotKey.known.displayLabel == "Control + Shift + 3（⌃⇧3）" else { return fail("hotkey label \(WordHotKey.next.displayLabel)") }
+        guard WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10").displayLabel == "Option + F10（⌥F10）" else { return fail("option label") }
         let custom = WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10")
         guard let data = try? JSONEncoder().encode(custom) else { return fail("encode hotkey") }
         kept.set(data, forKey: "nextShortcut")
@@ -3822,6 +3909,30 @@ private enum StatusItemLayoutTests {
         let keptModel = WordModel(storage: folder, defaults: kept)
         guard keptModel.nextShortcut == custom, keptModel.previousShortcut == .previous else { return fail("saved hotkey overwritten") }
         guard keptModel.autoMinutes == 0, keptModel.dailyGoal == 20, keptModel.panelWordFontSize == 18 else { return fail("saved settings overwritten") }
+        let other = WordHotKey(code: UInt32(kVK_F9), modifiers: UInt32(optionKey), label: "⌥ F9")
+        keptModel.setShortcut(other, action: 2)
+        keptModel.resetShortcut(action: 1)
+        guard keptModel.nextShortcut.matches(.next), keptModel.previousShortcut.matches(other) else { return fail("single hotkey reset") }
+        guard keptModel.shortcutsAreDefault == false else { return fail("other hotkeys were reset too") }
+        var registrations = 0
+        keptModel.onHotKeyChange = { registrations += 1; return true }
+        keptModel.resetShortcuts()
+        guard registrations == 1, keptModel.shortcutsAreDefault else { return fail("reset all did not register") }
+        let expected = WordHotKey.allDefaults
+        for (key, want) in zip(WordHotKey.storageKeys, expected) {
+            guard let data = kept.data(forKey: key),
+                  let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+                  saved.matches(want) else { return fail("reset was not saved \(key)") }
+        }
+        keptModel.onHotKeyChange = { false }
+        keptModel.setShortcut(custom, action: 1)
+        guard keptModel.nextShortcut.matches(custom) == false, keptModel.shortcutsAreDefault else { return fail("rejected hotkey stuck") }
+        keptModel.onHotKeyChange = { true }
+        keptModel.setShortcut(custom, action: 1)
+        guard keptModel.nextShortcut.matches(custom) else { return fail("custom hotkey not kept") }
+        keptModel.onHotKeyChange = { false }
+        keptModel.resetShortcuts()
+        guard keptModel.nextShortcut.matches(custom), keptModel.hotKeyMessage.contains("占用") else { return fail("failed reset was not rolled back") }
         return true
     }
 
@@ -3975,8 +4086,9 @@ private enum StatusItemLayoutTests {
         guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
               let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
         let releases = ReleaseNotes.parse(text)
-        guard releases.first?.version == "0.9.7" else { return fail("changelog newest") }
-        guard releases.contains(where: { $0.version == "0.9.6" }),
+        guard releases.first?.version == "0.9.8" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.7" }),
+              releases.contains(where: { $0.version == "0.9.6" }),
               releases.contains(where: { $0.version == "0.9.5" }),
               releases.contains(where: { $0.version == "0.8.0" }),
               releases.contains(where: { $0.version == "0.1.1" }) else { return fail("changelog history") }
@@ -3985,13 +4097,15 @@ private enum StatusItemLayoutTests {
             return fail("changelog not newest first")
         }
         let current = releases[0].lines.joined()
-        guard current.contains("继续背") else { return fail("0.9.7 notes") }
+        guard current.contains("恢复默认"), current.contains("Control") else { return fail("0.9.8 notes") }
+        let notes097 = releases.first { $0.version == "0.9.7" }?.lines.joined() ?? ""
+        guard notes097.contains("继续背") else { return fail("0.9.7 notes") }
         let previous = releases.first { $0.version == "0.9.6" }?.lines.joined() ?? ""
         guard previous.contains("打乱"), previous.contains("导出"), previous.contains("更新日志"),
-              previous.contains("⌃⇧") else { return fail("0.9.6 notes") }
-        guard ReleaseNotes.shouldPrompt(current: "0.9.7", seen: nil, releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.7", seen: "0.9.6", releases: releases),
-              ReleaseNotes.shouldPrompt(current: "0.9.7", seen: "0.9.7", releases: releases) == false,
+              previous.contains("Control") else { return fail("0.9.6 notes") }
+        guard ReleaseNotes.shouldPrompt(current: "0.9.8", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.8", seen: "0.9.7", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "0.9.8", seen: "0.9.8", releases: releases) == false,
               ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
         let name = "esai-wordbar-notes-\(UUID().uuidString)"
         guard let defaults = suite(name) else { return fail("notes defaults") }
@@ -3999,9 +4113,9 @@ private enum StatusItemLayoutTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = WordModel(storage: folder, defaults: defaults)
-        guard model.appVersion == "0.9.7", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("继续背") }) else { return fail("first launch prompt") }
+        guard model.appVersion == "0.9.8", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("恢复默认") }) else { return fail("first launch prompt") }
         model.dismissWhatsNew()
-        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.7" else { return fail("dismiss prompt") }
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "0.9.8" else { return fail("dismiss prompt") }
         let again = WordModel(storage: folder, defaults: defaults)
         guard again.showWhatsNew == false else { return fail("prompt shown twice") }
         return true
