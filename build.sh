@@ -18,7 +18,7 @@ else
 fi
 cp tools/mdx_importer/target/release/esai-mdx-importer "$app/Contents/MacOS/"
 cp Info.plist "$app/Contents/Info.plist"
-cp Resources/word-atlas.json Resources/EsaiStatusTemplate.pdf Resources/AppIcon.icns "$app/Contents/Resources/"
+cp Resources/word-atlas.json Resources/CHANGELOG.md Resources/EsaiStatusTemplate.pdf Resources/AppIcon.icns "$app/Contents/Resources/"
 cp LICENSE THIRD_PARTY_NOTICES.md README.md tools/convert_collins.py "$app/Contents/Resources/"
 ditto "$sparkle_runtime/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 cp "$sparkle_runtime/LICENSE" "$app/Contents/Resources/Licenses/Sparkle.txt"

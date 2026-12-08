@@ -121,6 +121,114 @@ private enum PanelKeyPolicy {
     static func shouldHijackTypedCharacter(hasMarkedText: Bool, textFieldFocused: Bool) -> Bool {
         !(hasMarkedText || textFieldFocused)
     }
+
+    /// Return on the finished study panel starts another batch. It stays out of search and out of an open card.
+    static func shouldContinueOnReturn(page: String, hasCurrentWord: Bool, searchQueryEmpty: Bool, hasMarkedText: Bool) -> Bool {
+        page == "study" && !hasCurrentWord && searchQueryEmpty && !hasMarkedText
+    }
+
+    enum StudyKeyAction: Equatable {
+        case revealMeaning
+        case previous
+        case next
+        case grade(Int)
+    }
+
+    /// Plain 1/2/3 and Q/W/E while the panel is open. Key codes only, so Option cannot turn them into å or ∑. No modifiers, and not while a text field is focused.
+    static func studyKeyAction(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags, textFieldFocused: Bool, hasMarkedText: Bool) -> StudyKeyAction? {
+        if textFieldFocused || hasMarkedText { return nil }
+        if !modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return nil }
+        switch Int(keyCode) {
+        case kVK_ANSI_1: return .revealMeaning
+        case kVK_ANSI_2: return .previous
+        case kVK_ANSI_3: return .next
+        case kVK_ANSI_Q: return .grade(0)
+        case kVK_ANSI_W: return .grade(1)
+        case kVK_ANSI_E: return .grade(2)
+        default: return nil
+        }
+    }
+}
+
+enum PracticeAction: Equatable {
+    case reveal
+    case grade
+    case wrong
+}
+
+struct PracticeDrill: Equatable {
+    var revealed = false
+    var finished = false
+    var hint: String?
+    var pulseReveal = false
+    var pulseGrades = false
+
+    /// Grading before the answer is showing only reveals it. Nothing here is a real review.
+    mutating func apply(_ action: PracticeAction) -> Bool {
+        switch action {
+        case .reveal:
+            revealed = true
+            hint = nil
+            pulseReveal = false
+            pulseGrades = false
+            return false
+        case .grade:
+            if !revealed {
+                revealed = true
+                hint = nil
+                pulseReveal = false
+                pulseGrades = false
+                return false
+            }
+            finished = true
+            return true
+        case .wrong:
+            if revealed {
+                hint = "按彩色键"
+                pulseGrades = true
+                pulseReveal = false
+            } else {
+                hint = "按这个"
+                pulseReveal = true
+                pulseGrades = false
+            }
+            return false
+        }
+    }
+}
+
+enum CoachTip: String, Equatable {
+    case goal
+    case export
+    case hotkey
+
+    var line: String {
+        switch self {
+        case .goal: return "今天的目标完成了。想再背就按「继续背」。"
+        case .export: return "已经背了不少。可以「导出」给 AI 出题。"
+        case .hotkey: return "快捷键没注册上。到设置里按「恢复默认快捷键」。"
+        }
+    }
+}
+
+enum CoachTips {
+    static func pick(goalDone: Bool, learned: Int, hotkeyFailed: Bool, dismissed: Set<String>) -> CoachTip? {
+        if hotkeyFailed, !dismissed.contains(CoachTip.hotkey.rawValue) { return .hotkey }
+        if goalDone, !dismissed.contains(CoachTip.goal.rawValue) { return .goal }
+        if learned >= 20, !dismissed.contains(CoachTip.export.rawValue) { return .export }
+        return nil
+    }
+}
+
+enum OnboardingBanner: Equatable {
+    case whatsNew
+    case tip(CoachTip)
+
+    static func current(showWhatsNew: Bool, tip: CoachTip?) -> OnboardingBanner? {
+        if showWhatsNew { return .whatsNew }
+        if let tip { return .tip(tip) }
+        return nil
+    }
 }
 
 /// Grade shortcuts apply to the current status-bar word even if the panel has never been opened.
@@ -238,18 +346,28 @@ private struct WordFooterAction: View {
 private struct WordGradeAction: View {
     let title: String
     let shortcut: String
+    var hint: String? = nil
     let hoverColor: Color
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(hovered ? hoverColor : Color.secondary)
-                .padding(.horizontal, 13).padding(.vertical, 6)
-                .background(hovered ? hoverColor.opacity(0.10) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hovered ? hoverColor : Color.secondary)
+                if let hint {
+                    Text(hint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 6)
+            .background(hovered ? hoverColor.opacity(0.10) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(shortcut)
@@ -350,18 +468,67 @@ struct ReviewState: Codable {
     var due: Date
     var seen: Int
     var last: Date
+    /// 0 忘了、1 模糊、2 认识，从早到晚。旧进度文件没有这个字段。
+    var grades: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case interval, due, seen, last, grades
+    }
+
+    init(interval: Int, due: Date, seen: Int, last: Date, grades: [Int] = []) {
+        self.interval = interval
+        self.due = due
+        self.seen = seen
+        self.last = last
+        self.grades = grades
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        interval = try container.decode(Int.self, forKey: .interval)
+        due = try container.decode(Date.self, forKey: .due)
+        seen = try container.decode(Int.self, forKey: .seen)
+        last = try container.decode(Date.self, forKey: .last)
+        grades = try container.decodeIfPresent([Int].self, forKey: .grades) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(interval, forKey: .interval)
+        try container.encode(due, forKey: .due)
+        try container.encode(seen, forKey: .seen)
+        try container.encode(last, forKey: .last)
+        try container.encode(grades, forKey: .grades)
+    }
+
+    /// 0.9.5 及更早只保存间隔。0 是忘了，1 是模糊，其余是认识。
+    static func inferredGrade(interval: Int) -> Int {
+        if interval <= 0 { return 0 }
+        if interval == 1 { return 1 }
+        return 2
+    }
 }
 
 struct WordHotKey: Codable, Equatable {
     let code: UInt32
     let modifiers: UInt32
     let label: String
-    static let next = WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10")
-    static let previous = WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey | shiftKey), label: "⌥ ⇧ F10")
-    static let meaning = WordHotKey(code: UInt32(kVK_F9), modifiers: UInt32(optionKey | shiftKey), label: "⌥ ⇧ F9")
-    static let forgot = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: UInt32(optionKey | cmdKey), label: "⌥ ⌘ 1")
-    static let uncertain = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: UInt32(optionKey | cmdKey), label: "⌥ ⌘ 2")
-    static let known = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: UInt32(optionKey | cmdKey), label: "⌥ ⌘ 3")
+    /// 默认只用 Option，避开 Control+Shift。按键用键码注册，避免 Option 打出特殊字符。
+    static var defaultModifiers: UInt32 { UInt32(optionKey) }
+    static let next = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: UInt32(optionKey), label: "⌥ 3")
+    static let previous = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: UInt32(optionKey), label: "⌥ 2")
+    static let meaning = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: UInt32(optionKey), label: "⌥ 1")
+    static let forgot = WordHotKey(code: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey), label: "⌥ Q")
+    static let uncertain = WordHotKey(code: UInt32(kVK_ANSI_W), modifiers: UInt32(optionKey), label: "⌥ W")
+    static let known = WordHotKey(code: UInt32(kVK_ANSI_E), modifiers: UInt32(optionKey), label: "⌥ E")
+    /// 0.9.8 及更早写进偏好的默认组合。只有和这些完全一致时才换成现在的 Option 默认。
+    static let legacyChord = UInt32(controlKey | shiftKey)
+    static let legacyNext = WordHotKey(code: UInt32(kVK_ANSI_N), modifiers: legacyChord, label: "⌃ ⇧ N")
+    static let legacyPrevious = WordHotKey(code: UInt32(kVK_ANSI_P), modifiers: legacyChord, label: "⌃ ⇧ P")
+    static let legacyMeaning = WordHotKey(code: UInt32(kVK_ANSI_M), modifiers: legacyChord, label: "⌃ ⇧ M")
+    static let legacyForgot = WordHotKey(code: UInt32(kVK_ANSI_1), modifiers: legacyChord, label: "⌃ ⇧ 1")
+    static let legacyUncertain = WordHotKey(code: UInt32(kVK_ANSI_2), modifiers: legacyChord, label: "⌃ ⇧ 2")
+    static let legacyKnown = WordHotKey(code: UInt32(kVK_ANSI_3), modifiers: legacyChord, label: "⌃ ⇧ 3")
     static let keyNames: [UInt32: String] = [
         UInt32(kVK_F1): "F1", UInt32(kVK_F2): "F2", UInt32(kVK_F3): "F3", UInt32(kVK_F4): "F4",
         UInt32(kVK_F5): "F5", UInt32(kVK_F6): "F6", UInt32(kVK_F7): "F7", UInt32(kVK_F8): "F8",
@@ -383,14 +550,553 @@ struct WordHotKey: Codable, Equatable {
         UInt32(kVK_ANSI_KeypadDecimal): "小键盘 .", UInt32(kVK_ANSI_KeypadPlus): "小键盘 +",
         UInt32(kVK_ANSI_KeypadMinus): "小键盘 −", UInt32(kVK_ANSI_KeypadMultiply): "小键盘 ×",
         UInt32(kVK_ANSI_KeypadDivide): "小键盘 ÷", UInt32(kVK_ANSI_KeypadEquals): "小键盘 =",
-        UInt32(kVK_ANSI_KeypadClear): "小键盘 Clear"
+        UInt32(kVK_ANSI_KeypadClear): "小键盘 Clear",
+        UInt32(kVK_ANSI_A): "A", UInt32(kVK_ANSI_B): "B", UInt32(kVK_ANSI_C): "C", UInt32(kVK_ANSI_D): "D",
+        UInt32(kVK_ANSI_E): "E", UInt32(kVK_ANSI_F): "F", UInt32(kVK_ANSI_G): "G", UInt32(kVK_ANSI_H): "H",
+        UInt32(kVK_ANSI_I): "I", UInt32(kVK_ANSI_J): "J", UInt32(kVK_ANSI_K): "K", UInt32(kVK_ANSI_L): "L",
+        UInt32(kVK_ANSI_M): "M", UInt32(kVK_ANSI_N): "N", UInt32(kVK_ANSI_O): "O", UInt32(kVK_ANSI_P): "P",
+        UInt32(kVK_ANSI_Q): "Q", UInt32(kVK_ANSI_R): "R", UInt32(kVK_ANSI_S): "S", UInt32(kVK_ANSI_T): "T",
+        UInt32(kVK_ANSI_U): "U", UInt32(kVK_ANSI_V): "V", UInt32(kVK_ANSI_W): "W", UInt32(kVK_ANSI_X): "X",
+        UInt32(kVK_ANSI_Y): "Y", UInt32(kVK_ANSI_Z): "Z",
+        UInt32(kVK_ANSI_0): "0", UInt32(kVK_ANSI_1): "1", UInt32(kVK_ANSI_2): "2", UInt32(kVK_ANSI_3): "3",
+        UInt32(kVK_ANSI_4): "4", UInt32(kVK_ANSI_5): "5", UInt32(kVK_ANSI_6): "6", UInt32(kVK_ANSI_7): "7",
+        UInt32(kVK_ANSI_8): "8", UInt32(kVK_ANSI_9): "9",
+        UInt32(kVK_ANSI_Equal): "=", UInt32(kVK_ANSI_Minus): "-", UInt32(kVK_ANSI_RightBracket): "]",
+        UInt32(kVK_ANSI_LeftBracket): "[", UInt32(kVK_ANSI_Quote): "'", UInt32(kVK_ANSI_Semicolon): ";",
+        UInt32(kVK_ANSI_Backslash): "\\", UInt32(kVK_ANSI_Comma): ",", UInt32(kVK_ANSI_Slash): "/",
+        UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Grave): "`"
     ]
+    static let allDefaults: [WordHotKey] = [next, previous, meaning, forgot, uncertain, known]
+    fileprivate static let storageKeys = ["nextShortcut", "previousShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"]
+
+    var keyText: String? { Self.keyNames[code] }
+
+    /// Words first, symbols in parentheses: Option + Q（⌥Q）.
     var displayLabel: String {
-        guard let key = Self.keyNames[code] else {
+        guard let key = keyText else {
             return label.unicodeScalars.contains(where: { (0xE000...0xF8FF).contains($0.value) })
                 ? "未识别按键，请重新录制" : label
         }
-        return "\(modifiers & UInt32(controlKey) != 0 ? "⌃ " : "")\(modifiers & UInt32(optionKey) != 0 ? "⌥ " : "")\(modifiers & UInt32(shiftKey) != 0 ? "⇧ " : "")\(modifiers & UInt32(cmdKey) != 0 ? "⌘ " : "")\(key)"
+        var words: [String] = []
+        var symbols = ""
+        if modifiers & UInt32(controlKey) != 0 { words.append("Control"); symbols += "⌃" }
+        if modifiers & UInt32(optionKey) != 0 { words.append("Option"); symbols += "⌥" }
+        if modifiers & UInt32(shiftKey) != 0 { words.append("Shift"); symbols += "⇧" }
+        if modifiers & UInt32(cmdKey) != 0 { words.append("Command"); symbols += "⌘" }
+        words.append(key)
+        let spoken = words.joined(separator: " + ")
+        guard !symbols.isEmpty else { return spoken }
+        return "\(spoken)（\(symbols)\(key)）"
+    }
+
+    func matches(_ other: WordHotKey) -> Bool {
+        code == other.code && modifiers == other.modifiers
+    }
+}
+
+/// 首次打开时的预设。已经写进系统偏好的值保持不变。
+private enum LearnerDefaults {
+    static let bookID = "core"
+    static let dailyGoal = 15
+    static let autoMinutes = 30
+    static let statusFontSize = 14.0
+    static let panelWordFontSize = 14.0
+
+    static func resolvedDailyGoal(_ defaults: UserDefaults) -> Int {
+        let raw = defaults.integer(forKey: "dailyGoal")
+        return max(1, raw == 0 ? dailyGoal : raw)
+    }
+
+    static func resolvedAutoMinutes(_ defaults: UserDefaults) -> Int {
+        guard defaults.object(forKey: "autoMinutes") != nil else { return autoMinutes }
+        return max(0, defaults.integer(forKey: "autoMinutes"))
+    }
+
+    static func resolvedStatusFontSize(_ defaults: UserDefaults) -> Double {
+        let saved = defaults.object(forKey: "statusFontSize") as? Double ?? statusFontSize
+        return (9...18).contains(saved) ? saved : statusFontSize
+    }
+
+    static func resolvedPanelWordFontSize(_ defaults: UserDefaults) -> Double {
+        let migrated = defaults.bool(forKey: "compactPanelWordV2Migrated")
+        let saved = defaults.object(forKey: "panelWordFontSize") as? Double ?? 25
+        let compacted = [21.0, 25.0].contains(saved) && !migrated ? panelWordFontSize : saved
+        return (12...30).contains(compacted) ? compacted : panelWordFontSize
+    }
+
+    static func resolvedAppearance(_ defaults: UserDefaults) -> String {
+        let saved = defaults.string(forKey: "appearanceMode") ?? "system"
+        return ["system", "light", "dark"].contains(saved) ? saved : "system"
+    }
+
+    /// Unset keys and the old Control+Shift defaults become the Option layout. Anything the user chose is left alone, and the result is saved.
+    static func migratedShortcut(_ defaults: UserDefaults, key: String, legacy: WordHotKey, updated: WordHotKey) -> WordHotKey {
+        let resolved: WordHotKey
+        if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(WordHotKey.self, from: data) {
+            resolved = saved.matches(legacy) ? updated : saved
+        } else {
+            resolved = updated
+        }
+        if let data = defaults.data(forKey: key),
+           let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+           saved.matches(resolved), saved.label == resolved.label {
+            return resolved
+        }
+        defaults.set(try? JSONEncoder().encode(resolved), forKey: key)
+        return resolved
+    }
+}
+
+private enum ReleaseNotes {
+    struct Release: Equatable {
+        var version: String
+        var lines: [String]
+    }
+
+    static func parse(_ markdown: String) -> [Release] {
+        var releases: [Release] = []
+        var version: String?
+        var lines: [String] = []
+        func flush() {
+            if let version, !lines.isEmpty {
+                releases.append(Release(version: version, lines: lines))
+            }
+            version = nil
+            lines = []
+        }
+        for raw in markdown.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("## ") {
+                flush()
+                version = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("- ") {
+                lines.append(String(line.dropFirst(2)))
+            }
+        }
+        flush()
+        return releases
+    }
+
+    static func bundled() -> [Release] {
+        guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parse(text)
+    }
+
+    static func shouldPrompt(current: String, seen: String?, releases: [Release]) -> Bool {
+        guard !current.isEmpty, seen != current else { return false }
+        return releases.contains { $0.version == current }
+    }
+}
+
+private enum BookOrderMode: String, Codable, Hashable {
+    case source
+    case shuffle
+
+    var title: String {
+        switch self {
+        case .source: return "按词书顺序"
+        case .shuffle: return "打乱顺序"
+        }
+    }
+}
+
+/// 出新词的顺序。打乱只用词书 id 和单词 id，所以每次 rebuildQueue、以及学会一个词，都不会把后面的新词重新洗牌。
+private enum NewWordOrder {
+    /// 至少这么多词，并且相邻词头有这么大比例已经按 A→Z 排，才把默认出词改成打乱。
+    static let alphabeticalMinimumCount = 8
+    static let alphabeticalPairFraction = 0.9
+
+    static func isEffectivelyAlphabetical(_ words: [WordEntry]) -> Bool {
+        guard words.count >= alphabeticalMinimumCount else { return false }
+        let heads = words.map { $0.w.lowercased() }
+        var ascending = 0
+        for index in 1..<heads.count where heads[index - 1] <= heads[index] {
+            ascending += 1
+        }
+        return Double(ascending) / Double(heads.count - 1) >= alphabeticalPairFraction
+    }
+
+    static func defaultMode(for words: [WordEntry]) -> BookOrderMode {
+        isEffectivelyAlphabetical(words) ? .shuffle : .source
+    }
+
+    /// `words` 必须已经是词书原顺序。按词书顺序时原样返回；打乱时用稳定散列。
+    static func sequence(_ words: [WordEntry], bookID: String, mode: BookOrderMode) -> [WordEntry] {
+        switch mode {
+        case .source: return words
+        case .shuffle: return ordered(words, bookID: bookID)
+        }
+    }
+
+    struct SortKey: Comparable {
+        var slice: UInt64
+        var level: Int
+        var hash: UInt64
+        var id: String
+
+        static func < (lhs: SortKey, rhs: SortKey) -> Bool {
+            if lhs.slice != rhs.slice { return lhs.slice < rhs.slice }
+            if lhs.level != rhs.level { return lhs.level < rhs.level }
+            if lhs.hash != rhs.hash { return lhs.hash < rhs.hash }
+            return lhs.id < rhs.id
+        }
+    }
+
+    static func cefrRank(_ cefr: String) -> Int {
+        switch cefr.uppercased() {
+        case "A1": return 0
+        case "A2": return 1
+        case "B1": return 2
+        case "B2": return 3
+        case "C1": return 4
+        case "C2": return 5
+        default: return 6
+        }
+    }
+
+    static func stableHash(_ text: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return hash
+    }
+
+    static func sortKey(bookID: String, word: WordEntry) -> SortKey {
+        let hash = stableHash(bookID + "\u{1f}" + word.id)
+        return SortKey(slice: hash % 256, level: cefrRank(word.cefr), hash: hash, id: word.id)
+    }
+
+    static func ordered(_ words: [WordEntry], bookID: String) -> [WordEntry] {
+        words.sorted { sortKey(bookID: bookID, word: $0) < sortKey(bookID: bookID, word: $1) }
+    }
+}
+
+/// 一份可以直接粘贴给 ChatGPT / Claude 的学习记录。说明写给模型，界面文字仍是中文。
+private enum LearningExport {
+    struct Sense: Encodable {
+        var pos: String
+        var zh: String
+        var en: String
+    }
+
+    struct Example: Encodable {
+        var en: String
+        var zh: String
+    }
+
+    struct Item: Encodable {
+        var word: String
+        var phoneticUK: String
+        var phoneticUS: String
+        var cefr: String
+        var topic: String
+        var senses: [Sense]
+        var examples: [Example]
+        var collocations: [String]
+        var synonyms: [String]
+        var tip: String
+        var grades: [String]
+        var gradesInferred: Bool
+        var seen: Int
+        var lastReviewed: Date?
+        var priority: Int
+    }
+
+    struct Stats: Encodable {
+        var bookCount: Int
+        var learned: Int
+        var known: Int
+        var fuzzy: Int
+        var forgot: Int
+        var learnedToday: Int
+        var dailyGoal: Int
+        var reviewedToday: Int
+        var dueNow: Int
+        var scheduledLater: Int
+        var streakDays: Int
+    }
+
+    struct Document: Encodable {
+        var book: String
+        var bookID: String
+        var generatedAt: Date
+        var levelRange: String
+        var stats: Stats
+        var recent: [Item]
+        var weak: [Item]
+        var dueNow: [Item]
+        var upcoming: [Item]
+        var recentOmitted: Int
+        var weakOmitted: Int
+        var dueOmitted: Int
+    }
+
+    static let recentLimit = 60
+    static let weakLimit = 40
+    static let dueLimit = 20
+    static let upcomingLimit = 20
+    static let recentDays = 14
+
+    static func filename(on date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "esai单词-学习记录-\(formatter.string(from: date)).md"
+    }
+
+    static func streak(reviewDates: [Date], now: Date, calendar: Calendar = .current) -> Int {
+        let days = Set(reviewDates.map { calendar.startOfDay(for: $0) })
+        guard !days.isEmpty else { return 0 }
+        var day = calendar.startOfDay(for: now)
+        if !days.contains(day) {
+            guard let yesterday = calendar.date(byAdding: .day, value: -1, to: day), days.contains(yesterday) else { return 0 }
+            day = yesterday
+        }
+        var count = 0
+        while days.contains(day) {
+            count += 1
+            guard let previous = calendar.date(byAdding: .day, value: -1, to: day) else { break }
+            day = previous
+        }
+        return count
+    }
+
+    static func gradeLabel(_ quality: Int) -> String {
+        switch quality {
+        case 0: return "忘了"
+        case 1: return "模糊"
+        case 2: return "认识"
+        default: return "未知"
+        }
+    }
+
+    static func latestGrade(grades: [Int], interval: Int) -> Int {
+        grades.last ?? ReviewState.inferredGrade(interval: interval)
+    }
+
+    static func isWeak(grades: [Int], interval: Int) -> Bool {
+        let effective = grades.isEmpty ? [ReviewState.inferredGrade(interval: interval)] : grades
+        if effective.last != 2 { return true }
+        return effective.filter { $0 == 0 }.count >= 2
+    }
+
+    static func priority(grades: [Int], interval: Int, seen: Int) -> Int {
+        let effective = grades.isEmpty ? [ReviewState.inferredGrade(interval: interval)] : grades
+        let forgot = effective.filter { $0 == 0 }.count
+        let fuzzy = effective.filter { $0 == 1 }.count
+        let last = effective.last ?? 2
+        var score = forgot * 5 + fuzzy * 2 + min(seen, 6)
+        if last == 0 { score += 4 }
+        else if last == 1 { score += 2 }
+        return score
+    }
+
+    static func markdown(_ document: Document) -> String {
+        var lines = instruction()
+        lines.append("## 学习摘要")
+        lines.append("")
+        lines.append("- 导出时间：\(displayTime(document.generatedAt))")
+        lines.append("- 当前词书：\(document.book)（\(document.bookID)）")
+        lines.append("- 词书词数：\(document.stats.bookCount)")
+        lines.append("- 级别范围：\(document.levelRange)")
+        lines.append("- 已学：\(document.stats.learned)（认识 \(document.stats.known) · 模糊 \(document.stats.fuzzy) · 忘了 \(document.stats.forgot)）")
+        lines.append("- 今日新学：\(document.stats.learnedToday) / \(document.stats.dailyGoal)")
+        lines.append("- 今日评分过的词：\(document.stats.reviewedToday)")
+        lines.append("- 现在到期：\(document.stats.dueNow)")
+        lines.append("- 已学但还没到复习时间：\(document.stats.scheduledLater)")
+        lines.append("- 连续学习：\(document.stats.streakDays) 天")
+        lines.append("")
+        lines.append(contentsOf: section("最近在学（近 \(recentDays) 天）", items: document.recent,
+            empty: "这 \(recentDays) 天还没有评分记录。",
+            truncated: document.recentOmitted > 0 ? "还有 \(document.recentOmitted) 个近期词没列在这里，摘要里的数字仍然是全部。" : nil))
+        lines.append(contentsOf: section("薄弱词", items: document.weak,
+            empty: "目前没有明显的薄弱词。认识得很稳的词不会出现在这里。",
+            truncated: document.weakOmitted > 0 ? "还有 \(document.weakOmitted) 个薄弱词没列在这里，优先列出更容易忘的。" : nil))
+        lines.append(contentsOf: section("现在到期", items: document.dueNow,
+            empty: "现在没有到期该复习的词。",
+            truncated: document.dueOmitted > 0 ? "还有 \(document.dueOmitted) 个到期词没列在这里，摘要里的数字是全部。" : nil))
+        lines.append(contentsOf: section("接下来的新词（还没评过分）", items: document.upcoming,
+            empty: "这本词书里还没学的新词已经没有了。",
+            truncated: nil))
+        lines.append("## 机器可读数据")
+        lines.append("")
+        lines.append("下面的 JSON 和上面是同一份记录。`grades` 用「忘了 / 模糊 / 认识」按时间从早到晚排列；`gradesInferred` 为 true 时，更早的逐次评分没有记录。`priority` 越大越该先复习。`lastReviewed` 为 null 表示还没评过。")
+        lines.append("")
+        lines.append("```json")
+        lines.append(json(document))
+        lines.append("```")
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func instruction() -> [String] {
+        [
+            "# esai单词 · 学习记录",
+            "",
+            "> 把这一整份文件发给 AI 即可，不必再解释背景。你是学习者本人；下面第一段是写给模型的。",
+            "",
+            "## 给 AI 的说明",
+            "",
+            "你是一位耐心的英语私教。学习者的母语是中文。下面是从 macOS 菜单栏背词应用「esai单词」导出的真实学习记录，不是示例词表。",
+            "",
+            "### 数据含义",
+            "- **学习摘要**：当前词书、已学数量、今天的新词和评分、现在到期的词、连续学习天数，以及这本词书的级别范围。请把练习难度放在这个范围里，不要突然换成更难的词。",
+            "- **最近在学**：近 \(recentDays) 天里学过或复习过的词，带音标、中文释义和例句。评分从早到晚：`忘了` 表示当时没记住，`模糊` 表示见过但不稳，`认识` 表示当时记得。最后一次代表目前的掌握。若写着「按复习间隔推断」，说明更早的逐次评分没有留下，只能确定最近这一次。",
+            "- **薄弱词**：经常忘了或仍然模糊的词，按该先复习的程度排列，可能和「最近在学」重叠。抽查和间隔复习都先照顾这里。",
+            "- **现在到期**：今天就该复习的词。**接下来的新词**还没有评分；用户没指定范围时，以最近在学和薄弱词为主，新词只作补充。",
+            "",
+            "解释用简体中文，例句和题目用英文。每次只练一小轮，不要把整份词表一次倒出来。答错时先给提示，再给答案、一句中文讲解和一个英文例句。",
+            "",
+            "### 练习菜单",
+            "如果用户没有指定玩法，先用三句话总结进度和最该补的薄弱点，然后请他从下面选一项。也可以直接建议最合适的一项，并马上开始一小轮。",
+            "",
+            "1. **抽查测验**：先给英文让他回忆中文，再给中文让他回忆英文和拼写。优先薄弱词。答错再讲。",
+            "2. **阅读理解**：用最近在学的词写一篇约 160–220 词的短文，难度贴合摘要里的级别，文后 4 道理解题。答案和简短解析单独放在文末。",
+            "3. **完形填空**：用最近在学的词做 8 道选词填空或完形，挖空的是这些目标词。文末给答案。",
+            "4. **造句批改**：每次给 5 个词（至少 2 个来自薄弱词），请学习者各写一个英文句子。然后逐句纠正语法、搭配和是否自然，给出修改后的句子和一句中文说明。",
+            "5. **间隔复习**：按遗忘风险排今天的复习顺序，薄弱词和现在到期的词在前。每个词用「提示 → 等他回忆 → 再揭晓」三步，不要一开始就显示释义。",
+            "6. **搭配与同义**：挑薄弱词和最近的词，练搭配、同义替换和易混词。每组给中文说明和两个英文例句。",
+            "7. **中文讲解**：针对他指出的词，用中文讲词义差别、常见搭配和用法陷阱，并配英文例句。",
+            "",
+            "开始前先看摘要里的级别。认识得很稳的词少考，忘了和模糊的词多考。如果「最近在学」和「薄弱词」都是空的，就用「接下来的新词」开始。",
+            ""
+        ]
+    }
+
+    private static func section(_ title: String, items: [Item], empty: String, truncated: String?) -> [String] {
+        var lines = ["## \(title)", ""]
+        if items.isEmpty {
+            lines.append(empty)
+            lines.append("")
+            return lines
+        }
+        if let truncated {
+            lines.append(truncated)
+            lines.append("")
+        }
+        for item in items {
+            lines.append(contentsOf: render(item))
+        }
+        return lines
+    }
+
+    private static func render(_ item: Item) -> [String] {
+        var lines = ["### \(oneLine(item.word))", ""]
+        let uk = item.phoneticUK.isEmpty ? "—" : oneLine(item.phoneticUK)
+        let us = item.phoneticUS.isEmpty ? "—" : oneLine(item.phoneticUS)
+        lines.append("- 音标：英 \(uk) · 美 \(us)")
+        var meta: [String] = []
+        if !item.cefr.isEmpty { meta.append("级别 \(item.cefr)") }
+        if !item.topic.isEmpty { meta.append("话题 \(topicName(item.topic))") }
+        if !meta.isEmpty { lines.append("- \(meta.joined(separator: " · "))") }
+        if item.senses.isEmpty {
+            lines.append("- 释义：词书没有留下释义")
+        } else {
+            for sense in item.senses {
+                let pos = sense.pos.isEmpty ? "释义" : oneLine(sense.pos)
+                lines.append("- \(pos)：\(oneLine(sense.zh))")
+                if !sense.en.isEmpty { lines.append("  - 英文：\(oneLine(sense.en))") }
+            }
+        }
+        for example in item.examples {
+            let zh = example.zh.isEmpty ? "" : " \(oneLine(example.zh))"
+            lines.append("- 例句：\(oneLine(example.en))\(zh)")
+        }
+        if !item.collocations.isEmpty {
+            lines.append("- 搭配：\(item.collocations.map(oneLine).joined(separator: "；"))")
+        }
+        if !item.synonyms.isEmpty {
+            lines.append("- 近义词：\(item.synonyms.map(oneLine).joined(separator: "、"))")
+        }
+        if !item.tip.isEmpty { lines.append("- 用法提示：\(oneLine(item.tip))") }
+        lines.append("- \(gradeLine(item))")
+        lines.append("")
+        return lines
+    }
+
+    private static func gradeLine(_ item: Item) -> String {
+        guard item.seen > 0 || !item.grades.isEmpty else { return "评分：还没有" }
+        let sequence = item.grades.isEmpty ? "未知" : item.grades.joined(separator: " → ")
+        var line = "评分：\(sequence)（见过 \(item.seen) 次"
+        if let last = item.lastReviewed { line += "，最近 \(displayTime(last))" }
+        line += "）"
+        if item.gradesInferred { line += "。更早的逐次评分没有记录，这一次按复习间隔推断" }
+        return line
+    }
+
+    private static func topicName(_ topic: String) -> String {
+        let names = [
+            "daily": "日常生活", "travel": "出行", "city": "城市", "education": "教育",
+            "work": "工作", "health": "健康", "science": "科学", "technology": "科技",
+            "society": "社会", "government": "政府与公共事务", "economy": "经济",
+            "environment": "环境", "history": "历史", "thinking": "思维", "emotion": "情感",
+            "freemdict": "下载词书", "popular": "考试词书", "custom": "自定义"
+        ]
+        return names[topic] ?? topic
+    }
+
+    private static func displayTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private static func oneLine(_ text: String) -> String {
+        text.replacingOccurrences(of: "```", with: "'''")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func json(_ document: Document) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(document), let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text.replacingOccurrences(of: "```", with: "'''").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func levelRange(of words: [WordEntry]) -> String {
+        let order = ["A1", "A2", "B1", "B2", "C1", "C2"]
+        let present = order.filter { level in words.contains { $0.cefr.uppercased() == level } }
+        if present.isEmpty { return "未标注" }
+        if present.count == 1 { return present[0] }
+        let indexes = present.compactMap { order.firstIndex(of: $0) }
+        if let first = indexes.first, let last = indexes.last, indexes == Array(first...last) {
+            return "\(present[0])–\(present[present.count - 1])"
+        }
+        return present.joined(separator: "、")
+    }
+
+    static func item(word: WordEntry, review: ReviewState?) -> Item {
+        let gradesInferred = review != nil && (review?.grades.isEmpty ?? true)
+        let codes: [Int]
+        if let review {
+            codes = review.grades.isEmpty ? [ReviewState.inferredGrade(interval: review.interval)] : review.grades
+        } else {
+            codes = []
+        }
+        return Item(
+            word: word.w,
+            phoneticUK: word.uk,
+            phoneticUS: word.us,
+            cefr: word.cefr,
+            topic: word.topic,
+            senses: word.senses.prefix(4).map { Sense(pos: $0.pos, zh: $0.zh, en: $0.en) },
+            examples: word.ex.prefix(2).map { Example(en: $0.en, zh: $0.zh) },
+            collocations: Array(word.col.prefix(3)),
+            synonyms: Array(word.syn.prefix(4)),
+            tip: word.tip,
+            grades: codes.map(gradeLabel),
+            gradesInferred: gradesInferred,
+            seen: review?.seen ?? 0,
+            lastReviewed: review?.last,
+            priority: review.map { priority(grades: $0.grades, interval: $0.interval, seen: $0.seen) } ?? 0
+        )
     }
 }
 
@@ -408,6 +1114,13 @@ struct WordHotKey: Codable, Equatable {
     @Published var collinsExpanded = true
     @Published var speechMessage = ""
     @Published var hotKeyMessage = ""
+    @Published var onboardingStep = 1
+    @Published var onboardingVisible = false
+    @Published var drill = PracticeDrill()
+    var forceReveal = false
+    var onPresentOnboarding: (() -> Void)?
+    var onDismissOnboarding: (() -> Void)?
+    private var dismissedCoachTips: Set<String> = []
     @Published var nextShortcut: WordHotKey
     @Published var previousShortcut: WordHotKey
     @Published var meaningShortcut: WordHotKey
@@ -416,6 +1129,8 @@ struct WordHotKey: Codable, Equatable {
     @Published var knownShortcut: WordHotKey
     @Published var page = "study"
     @Published var importMessage = ""
+    @Published var exportMessage = ""
+    @Published private(set) var bookOrderModes: [String: String] = [:]
     @Published var downloadBookID: String?
     @Published var downloadMessage = ""
     @Published var downloadDictionaryID: String?
@@ -425,33 +1140,36 @@ struct WordHotKey: Codable, Equatable {
     @Published private(set) var searchWord = ""
     @Published var searchFocusToken = 0
     @Published var dailyGoal: Int {
-        didSet { UserDefaults.standard.set(dailyGoal, forKey: "dailyGoal"); rebuildQueue() }
+        didSet { defaults.set(dailyGoal, forKey: "dailyGoal"); rebuildQueue() }
     }
     @Published var autoMinutes: Int {
-        didSet { UserDefaults.standard.set(autoMinutes, forKey: "autoMinutes"); onTimerChange?() }
+        didSet { defaults.set(autoMinutes, forKey: "autoMinutes"); onTimerChange?() }
+    }
+    @Published var recallFirst: Bool {
+        didSet { defaults.set(recallFirst, forKey: "recallFirst") }
     }
     @Published var appearanceMode: String {
         didSet {
             guard appearanceMode != oldValue else { return }
-            if persistAppearance { UserDefaults.standard.set(appearanceMode, forKey: "appearanceMode") }
+            if persistAppearance { defaults.set(appearanceMode, forKey: "appearanceMode") }
             onAppearanceChange?()
         }
     }
     var persistAppearance = true
     @Published var glassBackground: Bool {
-        didSet { UserDefaults.standard.set(glassBackground, forKey: "glassBackground") }
+        didSet { defaults.set(glassBackground, forKey: "glassBackground") }
     }
     @Published var statusFontSize: Double {
         didSet {
-            UserDefaults.standard.set(statusFontSize, forKey: "statusFontSize")
+            defaults.set(statusFontSize, forKey: "statusFontSize")
             onStatusFontChange?()
         }
     }
     @Published var panelWordFontSize: Double {
-        didSet { UserDefaults.standard.set(panelWordFontSize, forKey: "panelWordFontSize") }
+        didSet { defaults.set(panelWordFontSize, forKey: "panelWordFontSize") }
     }
     @Published private(set) var accentHex: String {
-        didSet { UserDefaults.standard.set(accentHex, forKey: "accentHex") }
+        didSet { defaults.set(accentHex, forKey: "accentHex") }
     }
     var onWordChange: (() -> Void)?
     var onTimerChange: (() -> Void)?
@@ -460,27 +1178,27 @@ struct WordHotKey: Codable, Equatable {
     var onStatusFontChange: (() -> Void)?
 
     private let atlas: [WordEntry]
-    private lazy var builtInWords: [String: [WordEntry]] = {
-        let starters = ["academic", "analysis", "significant", "sustainable", "impact", "evidence",
-            "approach", "factor", "benefit", "challenge", "research", "policy", "resource",
-            "context", "trend", "evaluate", "contribute", "perspective", "environmental", "implement"]
-        return [
-            "core": atlas.filter { ["B1", "B2", "C1"].contains($0.cefr) }
-                .sorted { (starters.firstIndex(of: $0.w.lowercased()) ?? 9999) < (starters.firstIndex(of: $1.w.lowercased()) ?? 9999) },
-            "reading": atlas.filter { ["B2", "C1", "C2"].contains($0.cefr) &&
-                ["science", "technology", "society", "government", "economy", "environment", "history"].contains($0.topic) },
-            "listening": atlas.filter { ["A2", "B1", "B2"].contains($0.cefr) &&
-                ["daily", "travel", "city", "education", "work", "health"].contains($0.topic) },
-            "speaking": atlas.filter { ["B1", "B2", "C1"].contains($0.cefr) &&
-                ["education", "environment", "health", "society", "technology", "thinking", "emotion"].contains($0.topic) }
-        ]
-    }()
+    private lazy var builtInWords: [String: [WordEntry]] = [
+        "core": atlas.filter { ["B1", "B2", "C1"].contains($0.cefr) },
+        "reading": atlas.filter { ["B2", "C1", "C2"].contains($0.cefr) &&
+            ["science", "technology", "society", "government", "economy", "environment", "history"].contains($0.topic) },
+        "listening": atlas.filter { ["A2", "B1", "B2"].contains($0.cefr) &&
+            ["daily", "travel", "city", "education", "work", "health"].contains($0.topic) },
+        "speaking": atlas.filter { ["B1", "B2", "C1"].contains($0.cefr) &&
+            ["education", "environment", "health", "society", "technology", "thinking", "emotion"].contains($0.topic) }
+    ]
     private var reviews: [String: ReviewState]
     private var customBooks: [CustomBook]
+    /// How many new words this book may introduce today. Raised by 「继续背」. Not written to the review file.
+    private var committedNewWords: [String: (day: Date, target: Int)] = [:]
     private var pendingAccentHex: String?
     private var accentCommitTask: Task<Void, Never>?
     private let speech = NSSpeechSynthesizer()
     private let storage: URL
+    private let defaults: UserDefaults
+    let appVersion: String
+    fileprivate let releaseNotes: [ReleaseNotes.Release]
+    @Published var showWhatsNew: Bool
     var onGrade: ((Int) -> Void)?
 
     static var defaultStorage: URL {
@@ -492,35 +1210,42 @@ struct WordHotKey: Codable, Equatable {
         self.init(storage: WordModel.defaultStorage)
     }
 
-    init(storage: URL) {
+    init(storage: URL, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.storage = storage
+        let notes = ReleaseNotes.bundled()
+        releaseNotes = notes
+        appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        showWhatsNew = ReleaseNotes.shouldPrompt(current: appVersion, seen: defaults.string(forKey: "seenChangelogVersion"), releases: notes)
         atlas = Bundle.main.url(forResource: "word-atlas", withExtension: "json")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode([WordEntry].self, from: $0) } ?? []
-        selectedBookID = UserDefaults.standard.string(forKey: "selectedBookID") ?? "core"
-        selectedDictionaryID = UserDefaults.standard.string(forKey: "selectedDictionaryID") ?? "collins"
-        dailyGoal = max(1, UserDefaults.standard.integer(forKey: "dailyGoal") == 0 ? 15 : UserDefaults.standard.integer(forKey: "dailyGoal"))
-        autoMinutes = UserDefaults.standard.integer(forKey: "autoMinutes")
-        let savedMode = UserDefaults.standard.string(forKey: "appearanceMode") ?? "system"
-        appearanceMode = ["system", "light", "dark"].contains(savedMode) ? savedMode : "system"
-        glassBackground = UserDefaults.standard.object(forKey: "glassBackground") as? Bool ?? true
-        let savedFontSize = UserDefaults.standard.object(forKey: "statusFontSize") as? Double ?? 14
-        statusFontSize = (9...18).contains(savedFontSize) ? savedFontSize : 14
-        let savedPanelFontSize = UserDefaults.standard.object(forKey: "panelWordFontSize") as? Double ?? 25
-        let compactFontSize = [21, 25].contains(savedPanelFontSize) && !UserDefaults.standard.bool(forKey: "compactPanelWordV2Migrated")
-            ? 14 : savedPanelFontSize
-        panelWordFontSize = (12...30).contains(compactFontSize) ? compactFontSize : 14
-        accentHex = AccentRGB(hex: UserDefaults.standard.string(forKey: "accentHex") ?? "")?.hex ?? "#0A8552"
-        nextShortcut = UserDefaults.standard.data(forKey: "nextShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .next
-        previousShortcut = UserDefaults.standard.data(forKey: "previousShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .previous
-        meaningShortcut = UserDefaults.standard.data(forKey: "meaningShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .meaning
-        forgotShortcut = UserDefaults.standard.data(forKey: "forgotShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .forgot
-        uncertainShortcut = UserDefaults.standard.data(forKey: "uncertainShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .uncertain
-        knownShortcut = UserDefaults.standard.data(forKey: "knownShortcut").flatMap { try? JSONDecoder().decode(WordHotKey.self, from: $0) } ?? .known
+        selectedBookID = defaults.string(forKey: "selectedBookID") ?? LearnerDefaults.bookID
+        selectedDictionaryID = defaults.string(forKey: "selectedDictionaryID") ?? "collins"
+        dailyGoal = LearnerDefaults.resolvedDailyGoal(defaults)
+        autoMinutes = LearnerDefaults.resolvedAutoMinutes(defaults)
+        recallFirst = defaults.object(forKey: "recallFirst") as? Bool ?? true
+        if let savedTips = defaults.stringArray(forKey: "dismissedCoachTips") {
+            dismissedCoachTips = Set(savedTips)
+        }
+        appearanceMode = LearnerDefaults.resolvedAppearance(defaults)
+        glassBackground = defaults.object(forKey: "glassBackground") as? Bool ?? true
+        statusFontSize = LearnerDefaults.resolvedStatusFontSize(defaults)
+        panelWordFontSize = LearnerDefaults.resolvedPanelWordFontSize(defaults)
+        accentHex = AccentRGB(hex: defaults.string(forKey: "accentHex") ?? "")?.hex ?? "#0A8552"
+        nextShortcut = LearnerDefaults.migratedShortcut(defaults, key: "nextShortcut", legacy: .legacyNext, updated: .next)
+        previousShortcut = LearnerDefaults.migratedShortcut(defaults, key: "previousShortcut", legacy: .legacyPrevious, updated: .previous)
+        meaningShortcut = LearnerDefaults.migratedShortcut(defaults, key: "meaningShortcut", legacy: .legacyMeaning, updated: .meaning)
+        forgotShortcut = LearnerDefaults.migratedShortcut(defaults, key: "forgotShortcut", legacy: .legacyForgot, updated: .forgot)
+        uncertainShortcut = LearnerDefaults.migratedShortcut(defaults, key: "uncertainShortcut", legacy: .legacyUncertain, updated: .uncertain)
+        knownShortcut = LearnerDefaults.migratedShortcut(defaults, key: "knownShortcut", legacy: .legacyKnown, updated: .known)
         reviews = (try? Data(contentsOf: storage.appendingPathComponent("reviews.json")))
             .flatMap { try? JSONDecoder().decode([String: ReviewState].self, from: $0) } ?? [:]
         customBooks = (try? Data(contentsOf: storage.appendingPathComponent("custom-books.json")))
             .flatMap { try? JSONDecoder().decode([CustomBook].self, from: $0) } ?? []
+        if let stored = defaults.dictionary(forKey: "bookOrderModes") {
+            bookOrderModes = stored.compactMapValues { $0 as? String }
+        }
         let personalCollins = storage.appendingPathComponent("dictionaries/collins.sqlite")
         if storage == WordModel.defaultStorage,
            !FileManager.default.fileExists(atPath: personalCollins.path),
@@ -534,9 +1259,9 @@ struct WordHotKey: Codable, Equatable {
             || (selectedDictionaryID.hasPrefix("ecdict.") && !FileManager.default.fileExists(atPath: storage.appendingPathComponent("dictionaries/ecdict.sqlite").path)) {
             selectedDictionaryID = "book"
         }
-        UserDefaults.standard.set(panelWordFontSize, forKey: "panelWordFontSize")
-        UserDefaults.standard.set(true, forKey: "compactPanelWordMigrated")
-        UserDefaults.standard.set(true, forKey: "compactPanelWordV2Migrated")
+        defaults.set(panelWordFontSize, forKey: "panelWordFontSize")
+        defaults.set(true, forKey: "compactPanelWordMigrated")
+        defaults.set(true, forKey: "compactPanelWordV2Migrated")
         rebuildQueue()
     }
 
@@ -631,8 +1356,11 @@ struct WordHotKey: Codable, Equatable {
                             ex: examples, col: [], fam: [], syn: [], ant: [], tip: "", cefr: "",
                             topic: "freemdict", note: "", id: "\(choice.id).\(headword.lowercased())")
                     }
-                    let unique = Dictionary(grouping: words, by: { $0.w.lowercased() })
-                        .values.compactMap(\.first).sorted { $0.w.localizedCaseInsensitiveCompare($1.w) == .orderedAscending }
+                    var seenHeadwords = Set<String>()
+                    var unique: [WordEntry] = []
+                    for word in words where seenHeadwords.insert(word.w.lowercased()).inserted {
+                        unique.append(word)
+                    }
                     guard unique.count >= 100 else {
                         throw NSError(domain: "esai-wordbar", code: 4,
                             userInfo: [NSLocalizedDescriptionKey: "词书内容不足，暂未导入。"])
@@ -747,18 +1475,139 @@ struct WordHotKey: Codable, Equatable {
         }
     }
 
-    private func words(for id: String) -> [WordEntry] {
+    fileprivate func words(for id: String) -> [WordEntry] {
         builtInWords[id] ?? customBooks.first(where: { $0.id == id })?.words ?? []
     }
 
     func selectBook(_ id: String, persistSelection: Bool = true) {
         selectedBookID = id
-        if persistSelection { UserDefaults.standard.set(id, forKey: "selectedBookID") }
+        if persistSelection { defaults.set(id, forKey: "selectedBookID") }
         queueIndex = 0
         rebuildQueue()
     }
 
     func refreshDay() { rebuildQueue() }
+
+    func dismissWhatsNew() {
+        defaults.set(appVersion, forKey: "seenChangelogVersion")
+        showWhatsNew = false
+    }
+
+    var shouldShowOnboarding: Bool {
+        defaults.string(forKey: "onboardingSeenVersion") != appVersion && !appVersion.isEmpty
+    }
+
+    var practiceWord: WordEntry? {
+        current ?? words(for: selectedBookID).first
+    }
+
+    var learnedWordCount: Int {
+        words(for: selectedBookID).filter { reviews[$0.id] != nil }.count
+    }
+
+    var dailyGoalReached: Bool {
+        learnedToday >= dailyGoal && current == nil && hasMoreNewWords && !hasDueWords
+    }
+
+    var hotkeyRegistrationFailed: Bool {
+        hotKeyMessage.hasPrefix("这些快捷键没能注册") || hotKeyMessage.hasPrefix("默认快捷键没能注册")
+    }
+
+    var coachTip: CoachTip? {
+        CoachTips.pick(goalDone: dailyGoalReached, learned: learnedWordCount,
+            hotkeyFailed: hotkeyRegistrationFailed, dismissed: dismissedCoachTips)
+    }
+
+    func dismissCoachTip() {
+        guard let tip = coachTip else { return }
+        objectWillChange.send()
+        dismissedCoachTips.insert(tip.rawValue)
+        defaults.set(Array(dismissedCoachTips), forKey: "dismissedCoachTips")
+    }
+
+    func chooseOnboardingBook(_ id: String) {
+        selectBook(id)
+        drill = PracticeDrill()
+        onboardingStep = 2
+    }
+
+    /// Practice keypresses never call grade(), so they do not change today's count or the review file.
+    func practice(_ action: PracticeAction) {
+        if drill.apply(action) { onboardingStep = 3 }
+    }
+
+    func replayOnboarding() {
+        drill = PracticeDrill()
+        onboardingStep = 1
+        page = "study"
+        onboardingVisible = true
+        onPresentOnboarding?()
+    }
+
+    func finishOnboarding() {
+        defaults.set(appVersion, forKey: "onboardingSeenVersion")
+        onboardingVisible = false
+        drill = PracticeDrill()
+        onboardingStep = 1
+        onDismissOnboarding?()
+    }
+
+    var whatsNewLines: [String] {
+        releaseNotes.first { $0.version == appVersion }?.lines ?? []
+    }
+
+    fileprivate func orderMode(for bookID: String) -> BookOrderMode {
+        if let raw = bookOrderModes[bookID], let mode = BookOrderMode(rawValue: raw) { return mode }
+        return NewWordOrder.defaultMode(for: words(for: bookID))
+    }
+
+    fileprivate func setOrderMode(_ mode: BookOrderMode, for bookID: String) {
+        guard orderMode(for: bookID) != mode else { return }
+        bookOrderModes[bookID] = mode.rawValue
+        defaults.set(bookOrderModes, forKey: "bookOrderModes")
+        guard selectedBookID == bookID else { return }
+        queueIndex = 0
+        rebuildQueue()
+    }
+
+    private func newWordTarget() -> Int {
+        let goal = max(1, dailyGoal)
+        guard let stored = committedNewWords[selectedBookID],
+              Calendar.current.isDate(stored.day, inSameDayAs: Date()) else { return goal }
+        return max(goal, stored.target)
+    }
+
+    var hasMoreNewWords: Bool {
+        words(for: selectedBookID).contains { reviews[$0.id] == nil }
+    }
+
+    var hasDueWords: Bool {
+        words(for: selectedBookID).contains { reviews[$0.id].map { $0.due <= .now } ?? false }
+    }
+
+    var nextNewBatchCount: Int {
+        let remaining = words(for: selectedBookID).filter { reviews[$0.id] == nil }.count
+        return min(max(dailyGoal, 1), remaining)
+    }
+
+    /// Another batch of new words for today, the same size as the daily goal, in this book's order.
+    func continueStudying() {
+        guard hasMoreNewWords else { return }
+        if queue.contains(where: { reviews[$0.id] == nil }) { return }
+        let remaining = words(for: selectedBookID).filter { reviews[$0.id] == nil }.count
+        let batch = min(max(1, dailyGoal), remaining)
+        let raised = learnedToday + batch
+        committedNewWords[selectedBookID] = (Date(), max(newWordTarget(), raised))
+        queueIndex = 0
+        rebuildQueue()
+    }
+
+    /// Due cards are not capped. If the panel is empty while any are due, put them back in front.
+    func continueReviewing() {
+        guard hasDueWords else { return }
+        queueIndex = 0
+        rebuildQueue()
+    }
 
     private func rebuildQueue() {
         let candidates = words(for: selectedBookID)
@@ -769,8 +1618,9 @@ struct WordHotKey: Codable, Equatable {
         }
         let due = candidates.filter { reviews[$0.id].map { $0.due <= .now } ?? false }
             .sorted { (reviews[$0.id]?.due ?? .distantFuture) < (reviews[$1.id]?.due ?? .distantFuture) }
-        let new = candidates.filter { reviews[$0.id] == nil }
-            .prefix(max(0, dailyGoal - learnedToday))
+        let unseen = candidates.filter { reviews[$0.id] == nil }
+        let orderedNew = NewWordOrder.sequence(unseen, bookID: selectedBookID, mode: orderMode(for: selectedBookID))
+        let new = Array(orderedNew.prefix(max(0, newWordTarget() - learnedToday)))
         queue = due + new
         queueIndex = min(queueIndex, max(0, queue.count - 1))
         revealed = false
@@ -811,9 +1661,15 @@ struct WordHotKey: Codable, Equatable {
         guard let word = current else { return }
         let previous = reviews[word.id]
         let interval = quality == 0 ? 0 : quality == 1 ? 1 : min(60, max(3, (previous?.interval ?? 0) * 2))
+        var history = previous?.grades ?? []
+        if history.isEmpty, let previous {
+            history = [ReviewState.inferredGrade(interval: previous.interval)]
+        }
+        history.append(quality)
+        if history.count > 12 { history.removeFirst(history.count - 12) }
         reviews[word.id] = ReviewState(interval: interval,
             due: Calendar.current.date(byAdding: .minute, value: interval == 0 ? 10 : interval * 1440, to: .now) ?? .now,
-            seen: (previous?.seen ?? 0) + 1, last: .now)
+            seen: (previous?.seen ?? 0) + 1, last: .now, grades: history)
         persist(reviews, to: "reviews.json")
         rebuildQueue()
         onGrade?(quality)
@@ -876,8 +1732,13 @@ struct WordHotKey: Codable, Equatable {
                 id: "custom.\(url.deletingPathExtension().lastPathComponent).\(word.lowercased())")
         }
         guard !imported.isEmpty else { importMessage = "没有找到可导入的单词。"; return }
+        var seenHeadwords = Set<String>()
+        var uniqueImported: [WordEntry] = []
+        for word in imported where seenHeadwords.insert(word.w.lowercased()).inserted {
+            uniqueImported.append(word)
+        }
         let book = CustomBook(id: UUID().uuidString, title: url.deletingPathExtension().lastPathComponent,
-            words: Array(Dictionary(grouping: imported, by: { $0.w.lowercased() }).values.compactMap(\.first).sorted { $0.w < $1.w }))
+            words: uniqueImported)
         customBooks.append(book)
         persist(customBooks, to: "custom-books.json")
         importMessage = "已导入 \(book.words.count) 个单词。"
@@ -907,7 +1768,7 @@ struct WordHotKey: Codable, Equatable {
     func selectDictionary(_ id: String) {
         guard id == "book" || (id == "collins" && collinsReady) || (id.hasPrefix("ecdict.") && ecdictReady) else { return }
         selectedDictionaryID = id
-        UserDefaults.standard.set(id, forKey: "selectedDictionaryID")
+        defaults.set(id, forKey: "selectedDictionaryID")
         collinsHTML = ""
         definitionText = ""
         collinsMessage = ""
@@ -1049,8 +1910,8 @@ struct WordHotKey: Codable, Equatable {
         default: knownShortcut = shortcut
         }
         if onHotKeyChange?() != false {
-            hotKeyMessage = "已设置 \(["下一词", "上一词", "按住显示中文", "忘了", "模糊", "认识"][action - 1])：\(shortcut.displayLabel)"
-            UserDefaults.standard.set(try? JSONEncoder().encode(shortcut), forKey: ["nextShortcut", "previousShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"][action - 1])
+            hotKeyMessage = "已设置 \(["下一词", "上一词", "显示中文", "忘了", "模糊", "认识"][action - 1])：\(shortcut.displayLabel)"
+            defaults.set(try? JSONEncoder().encode(shortcut), forKey: ["nextShortcut", "previousShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"][action - 1])
         } else {
             switch action {
             case 1: nextShortcut = old
@@ -1063,6 +1924,40 @@ struct WordHotKey: Codable, Equatable {
             _ = onHotKeyChange?()
             hotKeyMessage = "该快捷键已被占用，请换一个组合。"
         }
+    }
+
+    var shortcutsAreDefault: Bool {
+        zip([nextShortcut, previousShortcut, meaningShortcut, forgotShortcut, uncertainShortcut, knownShortcut], WordHotKey.allDefaults)
+            .allSatisfy { $0.matches($1) }
+    }
+
+    func resetShortcut(action: Int) {
+        guard WordHotKey.allDefaults.indices.contains(action - 1) else { return }
+        setShortcut(WordHotKey.allDefaults[action - 1], action: action)
+    }
+
+    func resetShortcuts() {
+        let previous = [nextShortcut, previousShortcut, meaningShortcut, forgotShortcut, uncertainShortcut, knownShortcut]
+        applyShortcuts(WordHotKey.allDefaults)
+        if onHotKeyChange?() != false {
+            for (key, shortcut) in zip(WordHotKey.storageKeys, WordHotKey.allDefaults) {
+                defaults.set(try? JSONEncoder().encode(shortcut), forKey: key)
+            }
+            hotKeyMessage = "已恢复默认快捷键：Option + 1 显示中文，2 上一词，3 下一词，Q 忘了，W 模糊，E 认识。"
+        } else {
+            applyShortcuts(previous)
+            _ = onHotKeyChange?()
+            hotKeyMessage = "默认快捷键没能注册，可能被其他应用占用。请到「设置 → 快捷键」换一个。"
+        }
+    }
+
+    private func applyShortcuts(_ shortcuts: [WordHotKey]) {
+        nextShortcut = shortcuts[0]
+        previousShortcut = shortcuts[1]
+        meaningShortcut = shortcuts[2]
+        forgotShortcut = shortcuts[3]
+        uncertainShortcut = shortcuts[4]
+        knownShortcut = shortcuts[5]
     }
 
     func loadCollins(_ searchedWord: String? = nil) {
@@ -1102,6 +1997,100 @@ struct WordHotKey: Codable, Equatable {
     func openDictionaryFolder() {
         try? FileManager.default.createDirectory(at: dictionaryFolderURL, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dictionaryFolderURL)
+    }
+
+    func learningExportMarkdown(now: Date = .now) -> String {
+        LearningExport.markdown(learningExportDocument(now: now))
+    }
+
+    func copyLearningExport() {
+        let markdown = learningExportMarkdown()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+        exportMessage = "已复制到剪贴板，可以直接粘贴给 AI。"
+    }
+
+    func saveLearningExport() {
+        let markdown = learningExportMarkdown()
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowsOtherFileTypes = false
+        panel.isExtensionHidden = false
+        var types: [UTType] = [.plainText]
+        if let markdownType = UTType(filenameExtension: "md") { types.insert(markdownType, at: 0) }
+        panel.allowedContentTypes = types
+        panel.nameFieldStringValue = LearningExport.filename(on: Date())
+        panel.title = "导出学习记录"
+        panel.prompt = "导出"
+        panel.message = "保存成一份 Markdown，整份发给 ChatGPT、Claude 等即可。"
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try markdown.write(to: url, atomically: true, encoding: .utf8)
+            exportMessage = "已保存「\(url.lastPathComponent)」。可以把文件发给 AI。"
+        } catch {
+            exportMessage = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func learningExportDocument(now: Date) -> LearningExport.Document {
+        let calendar = Calendar.current
+        let bookWords = words(for: selectedBookID)
+        let cutoff = calendar.date(byAdding: .day, value: -(LearningExport.recentDays - 1), to: calendar.startOfDay(for: now)) ?? now
+        func review(of word: WordEntry) -> ReviewState? { reviews[word.id] }
+        let learned = bookWords.compactMap { word -> (WordEntry, ReviewState)? in
+            guard let state = review(of: word) else { return nil }
+            return (word, state)
+        }
+        let recentPairs = learned
+            .filter { $0.1.last >= cutoff }
+            .sorted { $0.1.last > $1.1.last }
+        let weakPairs = learned
+            .filter { LearningExport.isWeak(grades: $0.1.grades, interval: $0.1.interval) }
+            .sorted {
+                let left = LearningExport.priority(grades: $0.1.grades, interval: $0.1.interval, seen: $0.1.seen)
+                let right = LearningExport.priority(grades: $1.1.grades, interval: $1.1.interval, seen: $1.1.seen)
+                if left != right { return left > right }
+                return $0.1.last > $1.1.last
+            }
+        let duePairs = learned
+            .filter { $0.1.due <= now }
+            .sorted { $0.1.due < $1.1.due }
+        let unseen = bookWords.filter { reviews[$0.id] == nil }
+        let upcoming = Array(NewWordOrder.sequence(unseen, bookID: selectedBookID, mode: orderMode(for: selectedBookID))
+            .prefix(LearningExport.upcomingLimit))
+        func counts(_ quality: Int) -> Int {
+            learned.filter { LearningExport.latestGrade(grades: $0.1.grades, interval: $0.1.interval) == quality }.count
+        }
+        let recentItems = recentPairs.prefix(LearningExport.recentLimit).map { LearningExport.item(word: $0.0, review: $0.1) }
+        let weakItems = weakPairs.prefix(LearningExport.weakLimit).map { LearningExport.item(word: $0.0, review: $0.1) }
+        let dueItems = duePairs.prefix(LearningExport.dueLimit).map { LearningExport.item(word: $0.0, review: $0.1) }
+        return LearningExport.Document(
+            book: bookTitle,
+            bookID: selectedBookID,
+            generatedAt: now,
+            levelRange: LearningExport.levelRange(of: bookWords),
+            stats: LearningExport.Stats(
+                bookCount: bookWords.count,
+                learned: learned.count,
+                known: counts(2),
+                fuzzy: counts(1),
+                forgot: counts(0),
+                learnedToday: learnedToday,
+                dailyGoal: dailyGoal,
+                reviewedToday: learned.filter { calendar.isDate($0.1.last, inSameDayAs: now) }.count,
+                dueNow: duePairs.count,
+                scheduledLater: learned.filter { $0.1.due > now }.count,
+                streakDays: LearningExport.streak(reviewDates: learned.map { $0.1.last }, now: now, calendar: calendar)
+            ),
+            recent: recentItems,
+            weak: weakItems,
+            dueNow: dueItems,
+            upcoming: upcoming.map { LearningExport.item(word: $0, review: nil) },
+            recentOmitted: max(0, recentPairs.count - recentItems.count),
+            weakOmitted: max(0, weakPairs.count - weakItems.count),
+            dueOmitted: max(0, duePairs.count - dueItems.count)
+        )
     }
 
     private func persist<T: Encodable>(_ value: T, to name: String) {
@@ -1171,6 +2160,9 @@ private struct HotKeyRecorder: NSViewRepresentable {
     }
     func updateNSView(_ button: HotKeyCaptureButton, context: Context) {
         button.title = shortcut.displayLabel
+        button.font = .systemFont(ofSize: 11)
+        button.lineBreakMode = .byTruncatingTail
+        button.toolTip = shortcut.displayLabel
         button.setAccessibilityLabel("\(title)：\(shortcut.displayLabel)")
         button.onCapture = onCapture
     }
@@ -1187,14 +2179,22 @@ private struct HotKeyRecorder: NSViewRepresentable {
 private struct ShortcutRow: View {
     let title: String
     let shortcut: WordHotKey
+    let isDefault: Bool
     let onCapture: (WordHotKey) -> Void
+    let onReset: () -> Void
 
     var body: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(title).font(.callout.weight(.medium))
-            Spacer()
+            Spacer(minLength: 8)
+            if !isDefault {
+                Button("恢复") { onReset() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .help("把这项改回默认")
+            }
             HotKeyRecorder(title: title, shortcut: shortcut, onCapture: onCapture)
-                .frame(width: 128, height: 26)
+                .frame(width: 196, height: 26)
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .wordCard(raised: false)
@@ -1559,6 +2559,7 @@ struct WordPanel: View {
     @State private var hexError = false
     @State private var settingsTab = CommandLine.arguments.contains("--preview-settings=dictionaries") ? "dictionaries" : "books"
     @State private var bookTab = CommandLine.arguments.contains("--preview-settings=books") ? "discover" : "mine"
+    @State private var showExportChoices = false
     private var word: WordEntry? { model.current }
     private var accent: Color { model.accentColor }
 
@@ -1569,10 +2570,17 @@ struct WordPanel: View {
             if model.page == "settings" {
                 settingsTabs.padding(.horizontal, 17).padding(.top, 12).padding(.bottom, 4)
             }
+            if !model.onboardingVisible && model.showWhatsNew && !model.whatsNewLines.isEmpty {
+                whatsNewBanner.padding(.horizontal, 17).padding(.top, 10)
+            } else if !model.onboardingVisible, let tip = model.coachTip {
+                coachTipBanner(tip).padding(.horizontal, 17).padding(.top, 10)
+            }
             ScrollView {
                 Group {
-                    if model.page == "study" { study }
+                    if model.onboardingVisible { onboardingContent }
+                    else if model.page == "study" { study }
                     else if model.page == "search" { search }
+                    else if model.page == "changelog" { changelogPage }
                     else { settingsContent }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1581,9 +2589,26 @@ struct WordPanel: View {
             }
             .modifier(ScrollBackgroundClear())
             .background(Color.clear)
-            .id("\(model.page)-\(settingsTab)-\(model.current?.id ?? "")")
+            .id("\(model.onboardingVisible ? "guide-\(model.onboardingStep)" : model.page)-\(settingsTab)-\(model.current?.id ?? "")")
             WordSurface.hairline.frame(height: 1)
-            if model.page == "study" && model.revealed && word != nil {
+            if model.onboardingVisible && model.onboardingStep == 2 {
+                HStack(spacing: 4) {
+                    WordGradeAction(title: "忘了", shortcut: "Q", hint: "Q", hoverColor: .orange) { model.practice(.grade) }
+                    WordGradeAction(title: "模糊", shortcut: "W", hint: "W", hoverColor: .blue) { model.practice(.grade) }
+                    WordGradeAction(title: "认识", shortcut: "E", hint: "E", hoverColor: accent) { model.practice(.grade) }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 17).padding(.top, 8).padding(.bottom, 1)
+                if model.drill.pulseGrades, let hint = model.drill.hint {
+                    Text(hint).font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.bottom, 4)
+                }
+            } else if model.onboardingVisible && model.onboardingStep == 3 {
+                Button("开始") { model.finishOnboarding() }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 17).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if model.page == "study" && model.revealed && word != nil {
                 HStack(spacing: 4) {
                     WordGradeAction(title: "忘了", shortcut: model.forgotShortcut.displayLabel,
                         hoverColor: .orange) { model.grade(0) }
@@ -1594,6 +2619,10 @@ struct WordPanel: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 17).padding(.top, 8).padding(.bottom, 1)
+                Text("1 显示中文 · 2 上一词 · 3 下一词 · Q 忘了 · W 模糊 · E 认识")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 6)
             }
             footer.padding(.horizontal, 17).padding(.vertical, 11)
         }
@@ -1601,10 +2630,19 @@ struct WordPanel: View {
         .background { if !model.glassBackground || reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
         .tint(accent)
         .preferredColorScheme(model.appearanceMode == "dark" ? .dark : model.appearanceMode == "light" ? .light : nil)
+        .confirmationDialog("导出学习记录", isPresented: $showExportChoices, titleVisibility: .visible) {
+            Button("保存为 Markdown…") { model.saveLearningExport() }
+            Button("复制到剪贴板") { model.copyLearningExport() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("含进度、最近在学的词和薄弱词，以及写给 AI 的练习说明。")
+        }
         .onChange(of: model.page) { page in
             if page == "study" {
-                if !model.revealed { model.revealCurrent() }
-                else { model.loadCollins() }
+                if model.forceReveal || !model.recallFirst {
+                    if !model.revealed { model.revealCurrent() }
+                    else { model.loadCollins() }
+                }
             }
         }
     }
@@ -1620,7 +2658,11 @@ struct WordPanel: View {
                     }
                     Text("esai单词").font(.title3.weight(.semibold))
                     Spacer(minLength: 8)
-                    if model.page == "study" {
+                    if model.onboardingVisible {
+                        onboardingSteps
+                        Button("跳过") { model.finishOnboarding() }
+                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    } else if model.page == "study" {
                         Button {
                             settingsTab = "books"
                             bookTab = "mine"
@@ -1632,6 +2674,13 @@ struct WordPanel: View {
                         }
                         .buttonStyle(.plain).help("选择词书")
                     }
+                } else if model.page == "changelog" {
+                    Button { model.page = "settings" } label: {
+                        Label("返回", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    Text("更新日志").font(.title3.weight(.semibold))
+                    Spacer()
                 } else {
                     Button { model.page = "study" } label: {
                         Label("返回", systemImage: "chevron.left")
@@ -1641,14 +2690,14 @@ struct WordPanel: View {
                     Spacer()
                 }
             }
-            if model.page == "study" || model.page == "search" {
+            if !model.onboardingVisible && (model.page == "study" || model.page == "search") {
                 EsaiSearchBar(text: model.searchQuery, focusToken: model.searchFocusToken) { query in
                     model.updateSearchQuery(query)
                 } onSubmit: {
                     if let first = model.searchMatches.first { model.selectSearchWord(first) }
                 }
             }
-            if model.page == "study" && word != nil {
+            if !model.onboardingVisible && model.page == "study" && word != nil {
                 HStack(spacing: 7) {
                     Text("学习中").font(.caption.weight(.semibold)).foregroundStyle(accent)
                         .padding(.horizontal, 7).padding(.vertical, 3)
@@ -1671,8 +2720,95 @@ struct WordPanel: View {
         }
     }
 
+    private var onboardingSteps: some View {
+        HStack(spacing: 5) {
+            ForEach(1...3, id: \.self) { step in
+                Circle()
+                    .fill(step == model.onboardingStep ? accent : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .accessibilityLabel("第 \(model.onboardingStep) 步，共 3 步")
+    }
+
+    private var onboardingContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch model.onboardingStep {
+            case 1:
+                Text("选一本词书").font(.headline)
+                ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
+                    Button { model.chooseOnboardingBook(book.id) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
+                                .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
+                            Text(book.title).font(.callout.weight(.semibold))
+                            Spacer()
+                            Text("\(book.count) 词").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(11)
+                    .wordCard(raised: model.selectedBookID == book.id)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                        model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
+                }
+            case 2:
+                if let word = model.practiceWord {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(word.w).font(.system(size: model.panelWordFontSize, weight: .medium))
+                            .minimumScaleFactor(0.75).lineLimit(1)
+                        HStack(spacing: 8) {
+                            Text("英 \(word.uk)  美 \(word.us)")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if !word.cefr.isEmpty {
+                                Text(word.cefr).font(.caption2.weight(.medium)).foregroundStyle(accent)
+                            }
+                        }
+                    }
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .wordCard()
+                    if model.drill.revealed {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("词书释义").font(.headline)
+                            Text(word.senses.first.map { "\($0.pos) \($0.zh)" } ?? "中文")
+                                .font(.callout)
+                        }
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                        .wordCard(raised: false)
+                    }
+                    Button { model.practice(.reveal) } label: {
+                        Text("⌥ 1 看中文")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(model.drill.pulseReveal ? accent : Color.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.primary.opacity(model.drill.pulseReveal ? 0.10 : 0.06),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    if model.drill.pulseReveal, let hint = model.drill.hint {
+                        Text(hint).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            default:
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.top, 3)
+                    Text("平时点这里背单词，快捷键在任何软件里都能用")
+                        .font(.callout)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .wordCard(raised: false)
+            }
+        }
+    }
+
     private var study: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if model.hotKeyMessage.hasPrefix("这些快捷键没能注册") || model.hotKeyMessage.hasPrefix("默认快捷键没能注册") {
+                Text(model.hotKeyMessage).font(.caption).foregroundStyle(.orange)
+            }
             if let word {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline) {
@@ -1799,13 +2935,39 @@ struct WordPanel: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
-                    Text("今天的单词已完成").font(.title3.weight(.semibold))
-                    Text("明天会按复习时间重新出现。也可以换一本词书继续学习。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
-                        .buttonStyle(.borderedProminent)
+                    if model.hasDueWords {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("还有词到了复习时间").font(.title3.weight(.semibold))
+                        Text("今天的新词目标不会挡住到期的复习。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("继续复习") { model.continueReviewing() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                        Text("也可以按回车。").font(.caption).foregroundStyle(.secondary)
+                    } else if model.hasMoreNewWords {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("今日目标已完成 🎉").font(.title3.weight(.semibold))
+                        Text("今天的 \(model.dailyGoal) 个新词已经背完。还可以按这本词书现在的顺序，再背 \(model.nextNewBatchCount) 个。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("继续背") { model.continueStudying() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                        Text("按回车也行。多背的词会计入复习，已经背过的进度不会清掉。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
+                        Text("这本词书暂时没有要背的词").font(.title3.weight(.semibold))
+                        Text("新词已经学完。还没到复习时间的词会按原来的时间回来，也可以换一本词书。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("选择词书") { settingsTab = "books"; bookTab = "mine"; model.page = "settings" }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 25)
+            }
+            if !model.exportMessage.isEmpty {
+                Text(model.exportMessage).font(.caption).foregroundStyle(accent)
             }
         }
     }
@@ -1883,7 +3045,7 @@ struct WordPanel: View {
                 ForEach(model.books.filter { ["core", "reading", "listening", "speaking"].contains($0.id) }, id: \.id) { book in
                     bookRow(book)
                 }
-                Text("按雅思学习场景筛选自 Word Atlas；不是雅思官方词表。")
+                Text("按雅思学习场景筛选自 Word Atlas；不是雅思官方词表。词书若按级别或话题排列，新词就按这个顺序；整本按字母排的才会自动打乱。每本词书右侧可以改，不改变已有的复习记录。")
                     .font(.caption).foregroundStyle(.secondary)
                 let personal = model.books.filter { !["core", "reading", "listening", "speaking"].contains($0.id) }
                 if !personal.isEmpty {
@@ -2054,25 +3216,39 @@ struct WordPanel: View {
     }
 
     private func bookRow(_ book: (id: String, title: String, detail: String, count: Int)) -> some View {
-        Button {
-            if model.selectedBookID != book.id { model.selectBook(book.id) }
-            model.page = "study"
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
-                    .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(book.title).font(.callout.weight(.semibold))
-                    Text(book.detail).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if model.selectedBookID != book.id { model.selectBook(book.id) }
+                model.page = "study"
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: model.selectedBookID == book.id ? "checkmark.circle.fill" : "book.closed")
+                        .foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(book.title).font(.callout.weight(.semibold))
+                        Text(book.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(model.selectedBookID == book.id ? "使用中" : "\(book.count) 词")
+                        .font(.caption).foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
                 }
-                Spacer()
-                Text(model.selectedBookID == book.id ? "使用中" : "\(book.count) 词")
-                    .font(.caption).foregroundStyle(model.selectedBookID == book.id ? accent : Color.secondary)
             }
-            .padding(11).wordCard(raised: model.selectedBookID == book.id)
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
-                model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
-        }.buttonStyle(.plain)
+            .buttonStyle(.plain)
+            Picker("出词顺序", selection: Binding(
+                get: { model.orderMode(for: book.id) },
+                set: { model.setOrderMode($0, for: book.id) }
+            )) {
+                Text("按词书顺序").tag(BookOrderMode.source)
+                Text("打乱顺序").tag(BookOrderMode.shuffle)
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel("\(book.title)的出词顺序")
+        }
+        .padding(11).wordCard(raised: model.selectedBookID == book.id)
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+            model.selectedBookID == book.id ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
     }
 
     private var settingsTabs: some View {
@@ -2233,6 +3409,8 @@ struct WordPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("学习计划").font(.headline)
                 Stepper("每天新词 \(model.dailyGoal) 个", value: $model.dailyGoal, in: 1...50)
+                Toggle("先回忆再看答案", isOn: $model.recallFirst)
+                    .toggleStyle(.switch).controlSize(.mini)
                 Picker("自动换词", selection: $model.autoMinutes) {
                     Text("关闭").tag(0)
                     Text("15 分钟").tag(15)
@@ -2242,25 +3420,50 @@ struct WordPanel: View {
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .wordCard(raised: false)
-            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。")
+            Text("切词不计为学会；按“忘了 / 模糊 / 认识”才会安排复习。每天的新词个数是目标，背完后可以在学习页按「继续背」再来一组。新词默认沿用词书原来的顺序。整本按字母排列时才会自动打乱，避免新词全是 a 开头；可在「设置 → 词书」里改回。已经记过的词仍按原来的复习时间回来。到期的复习不受这个个数限制。")
                 .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("带给 AI 辅导").font(.headline)
+                Text("把当前词书的进度、近两周学过的词和容易忘的词写成一份 Markdown。文件开头已经写好测验、阅读、完形填空、造句和间隔复习的用法，整份发给 ChatGPT、Claude 等即可。")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("保存为 Markdown…") { model.saveLearningExport() }
+                        .buttonStyle(.borderedProminent)
+                    Button("复制到剪贴板") { model.copyLearningExport() }
+                        .buttonStyle(.bordered)
+                }
+                if !model.exportMessage.isEmpty {
+                    Text(model.exportMessage).font(.caption).foregroundStyle(accent)
+                }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .wordCard(raised: false)
         }
     }
 
     private var shortcutSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("快捷键").font(.headline)
+            HStack {
+                Text("快捷键").font(.headline)
+                Spacer()
+                Button("恢复默认快捷键") { model.resetShortcuts() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.shortcutsAreDefault)
+            }
             Text("切换与查看").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ShortcutRow(title: "下一词", shortcut: model.nextShortcut) { model.setShortcut($0, action: 1) }
-            ShortcutRow(title: "上一词", shortcut: model.previousShortcut) { model.setShortcut($0, action: 2) }
-            ShortcutRow(title: "按住显示中文", shortcut: model.meaningShortcut) { model.setShortcut($0, action: 3) }
+            ShortcutRow(title: "显示中文", shortcut: model.meaningShortcut, isDefault: model.meaningShortcut.matches(.meaning)) { model.setShortcut($0, action: 3) } onReset: { model.resetShortcut(action: 3) }
+            ShortcutRow(title: "上一词", shortcut: model.previousShortcut, isDefault: model.previousShortcut.matches(.previous)) { model.setShortcut($0, action: 2) } onReset: { model.resetShortcut(action: 2) }
+            ShortcutRow(title: "下一词", shortcut: model.nextShortcut, isDefault: model.nextShortcut.matches(.next)) { model.setShortcut($0, action: 1) } onReset: { model.resetShortcut(action: 1) }
             WordSurface.hairline.frame(height: 1)
             Text("给当前单词评分").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ShortcutRow(title: "忘了", shortcut: model.forgotShortcut) { model.setShortcut($0, action: 4) }
-            ShortcutRow(title: "模糊", shortcut: model.uncertainShortcut) { model.setShortcut($0, action: 5) }
-            ShortcutRow(title: "认识", shortcut: model.knownShortcut) { model.setShortcut($0, action: 6) }
+            ShortcutRow(title: "忘了", shortcut: model.forgotShortcut, isDefault: model.forgotShortcut.matches(.forgot)) { model.setShortcut($0, action: 4) } onReset: { model.resetShortcut(action: 4) }
+            ShortcutRow(title: "模糊", shortcut: model.uncertainShortcut, isDefault: model.uncertainShortcut.matches(.uncertain)) { model.setShortcut($0, action: 5) } onReset: { model.resetShortcut(action: 5) }
+            ShortcutRow(title: "认识", shortcut: model.knownShortcut, isDefault: model.knownShortcut.matches(.known)) { model.setShortcut($0, action: 6) } onReset: { model.resetShortcut(action: 6) }
             if !model.hotKeyMessage.isEmpty { Text(model.hotKeyMessage).font(.caption).foregroundStyle(.orange) }
-            Text("不必打开面板，评分快捷键会对当前状态栏单词生效。点击对应按钮再按新组合；须包含 ⌥、⌃ 或 ⌘。")
+            Text("不必打开面板，评分快捷键会对当前状态栏单词生效。点击对应按钮再按新组合；须包含 Option、Control 或 Command。")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("默认是 Option + 1 显示中文，Option + 2 上一词，Option + 3 下一词，Option + Q 忘了，Option + W 模糊，Option + E 认识。面板打开且没有在输入时，也可以直接按 1、2、3、Q、W、E。显示中文在没开面板时仍是按住才在状态栏露出中文。改过之后，可以按「恢复默认快捷键」改回去。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -2268,6 +3471,56 @@ struct WordPanel: View {
     private var generalSettings: some View {
         VStack(alignment: .leading, spacing: 18) {
             UpdateControls(service: model.updates)
+            Button("更新日志") { model.page = "changelog" }
+                .buttonStyle(.bordered)
+            Button("重新查看引导") { model.replayOnboarding() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var whatsNewBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("本版更新 \(model.appVersion)").font(.callout.weight(.semibold))
+                Spacer()
+                Button("知道了") { model.dismissWhatsNew() }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+            ForEach(Array(model.whatsNewLines.prefix(3).enumerated()), id: \.offset) { _, line in
+                Text("· \(line)").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("查看更新日志") {
+                model.dismissWhatsNew()
+                model.page = "changelog"
+            }
+            .buttonStyle(.plain).font(.caption).foregroundStyle(accent)
+        }
+        .padding(12).wordCard(raised: false)
+    }
+
+    private func coachTipBanner(_ tip: CoachTip) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(tip.line).font(.callout)
+            Spacer(minLength: 8)
+            Button("知道了") { model.dismissCoachTip() }
+                .buttonStyle(.bordered).controlSize(.small)
+        }
+        .padding(12).wordCard(raised: false)
+    }
+
+    private var changelogPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if model.releaseNotes.isEmpty {
+                Text("还没有更新说明。").foregroundStyle(.secondary)
+            }
+            ForEach(Array(model.releaseNotes.enumerated()), id: \.offset) { _, release in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(release.version).font(.headline)
+                    ForEach(Array(release.lines.enumerated()), id: \.offset) { _, line in
+                        Text("· \(line)").font(.callout)
+                    }
+                }
+            }
         }
     }
 
@@ -2276,6 +3529,9 @@ struct WordPanel: View {
             if model.page == "study" {
                 WordFooterAction(title: "设置", symbol: "slider.horizontal.3", destructive: false) {
                     model.page = "settings"
+                }
+                WordFooterAction(title: "导出", symbol: "square.and.arrow.up", destructive: false) {
+                    showExportChoices = true
                 }
             } else if model.page == "search" {
                 WordFooterAction(title: "返回背词", symbol: "chevron.left", destructive: false) {
@@ -2318,13 +3574,29 @@ struct WordPanel: View {
             guard let self else { return }
             self.clearGradeFeedback()
             self.updateStatus()
-            if (self.previewWindow != nil || self.popover.isShown) && self.model.page == "study" && !self.model.revealed {
+            if (self.model.forceReveal || !self.model.recallFirst),
+               (self.previewWindow != nil || self.popover.isShown),
+               self.model.page == "study", !self.model.revealed {
                 self.model.revealCurrent()
             }
+        }
+        if let path = CommandLine.arguments.first(where: { $0.hasPrefix("--panel-shot=") })
+            .map({ String($0.split(separator: "=", maxSplits: 1).last ?? "") }), !path.isEmpty {
+            model.dismissWhatsNew()
+            openSnapshotWindow(path: path)
+            return
+        }
+        if let shot = Self.onboardingShot() {
+            model.dismissWhatsNew()
+            model.onboardingVisible = true
+            model.onboardingStep = shot.screen
+            openSnapshotWindow(path: shot.path)
+            return
         }
         let snapshotPath = CommandLine.arguments.first(where: { $0.hasPrefix("--snapshot=") })
             .map { String($0.split(separator: "=", maxSplits: 1).last ?? "") }
         if CommandLine.arguments.contains("--preview") || snapshotPath != nil {
+            model.forceReveal = true
             if let appearance = CommandLine.arguments.first(where: { $0.hasPrefix("--preview-appearance=") })
                 .map({ String($0.split(separator: "=", maxSplits: 1).last ?? "") }) {
                 model.persistAppearance = false
@@ -2381,6 +3653,10 @@ struct WordPanel: View {
         model.onHotKeyChange = { [weak self] in self?.registerHotKeys() ?? false }
         model.onStatusFontChange = { [weak self] in self?.applyStatusFont() }
         model.onGrade = { [weak self] quality in self?.showGradeFeedback(quality) }
+        model.onPresentOnboarding = { [weak self] in
+            guard let self, !self.popover.isShown else { return }
+            self.togglePopover()
+        }
         applyAppearance()
         updateStatus()
         scheduleTimer()
@@ -2401,6 +3677,7 @@ struct WordPanel: View {
             }
             Task { @MainActor in
                 if identifier.id == 3 {
+                    if !released { owner.model.revealCurrent() }
                     owner.showingStatusMeaning = !released
                     owner.updateStatus()
                 } else if !released {
@@ -2418,8 +3695,10 @@ struct WordPanel: View {
             return noErr
             }, eventTypes.count, eventTypes.baseAddress, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
-        if handlerStatus != noErr { model.hotKeyMessage = "无法监听全局快捷键（\(handlerStatus)）。" }
-        if !registerHotKeys() { model.hotKeyMessage = "快捷键注册失败，请在设置中更换。" }
+        if handlerStatus != noErr { model.hotKeyMessage = "无法监听全局快捷键（\(handlerStatus)）。请到「设置 → 快捷键」查看。" }
+        if !registerHotKeys(), model.hotKeyMessage.isEmpty {
+            model.hotKeyMessage = "快捷键注册失败，请到「设置 → 快捷键」换一个。"
+        }
         if CommandLine.arguments.contains("--hotkey-check") {
             print("HOTKEY_CHECK next=\(model.nextShortcut.displayLabel) previous=\(model.previousShortcut.displayLabel) meaning=\(model.meaningShortcut.displayLabel) forgot=\(model.forgotShortcut.displayLabel) uncertain=\(model.uncertainShortcut.displayLabel) known=\(model.knownShortcut.displayLabel) registered=\(model.hotKeyMessage.isEmpty)")
             exit(model.hotKeyMessage.isEmpty ? 0 : 2)
@@ -2450,13 +3729,39 @@ struct WordPanel: View {
                     let revealed = self?.model.revealed == true
                     let responder = self?.popover.contentViewController?.view.window?.firstResponder
                     let searchFocused = responder is NSTextView
+                    let recall = self?.model.recallFirst == true && self?.model.forceReveal != true
                     print("FOCUS_CHECK active=\(active) key=\(key) shown=\(shown) revealed=\(revealed) search=\(searchFocused) responder=\(responder.map { String(describing: type(of: $0)) } ?? "none")")
-                    exit(active && key && shown && revealed
+                    exit(active && key && shown && revealed == !recall
                         && (!CommandLine.arguments.contains("--search-focus-check") || searchFocused) ? 0 : 2)
                 }
             }
         } else if CommandLine.arguments.contains("--show-panel") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.togglePopover() }
+        } else if model.shouldShowOnboarding {
+            model.onboardingStep = 1
+            model.onboardingVisible = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.togglePopover()
+            }
+        }
+    }
+
+    private static func onboardingShot() -> (screen: Int, path: String)? {
+        guard let index = CommandLine.arguments.firstIndex(of: "--onboarding-shot"),
+              CommandLine.arguments.count > index + 2,
+              let screen = Int(CommandLine.arguments[index + 1]),
+              (1...3).contains(screen) else { return nil }
+        return (screen, CommandLine.arguments[index + 2])
+    }
+
+    private func handleOnboardingKey(_ event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let plainOrOption = mods.isEmpty || mods == .option
+        guard plainOrOption else { model.practice(.wrong); return }
+        switch Int(event.keyCode) {
+        case kVK_ANSI_1: model.practice(.reveal)
+        case kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_E: model.practice(.grade)
+        default: model.practice(.wrong)
         }
     }
 
@@ -2488,7 +3793,8 @@ struct WordPanel: View {
         } else {
             button.title = wordTitle
         }
-        button.toolTip = model.current.map { "\($0.w) · \($0.senses.first?.zh ?? "") · \(model.bookTitle)" } ?? "今天的单词已完成"
+        button.toolTip = model.current.map { "\($0.w) · \($0.senses.first?.zh ?? "") · \(model.bookTitle)" }
+            ?? (model.hasMoreNewWords ? "今日目标已完成，打开面板可以继续背" : "今天没有待背的词")
     }
 
     private func showGradeFeedback(_ quality: Int) {
@@ -2535,15 +3841,26 @@ struct WordPanel: View {
             EventHotKeyID(signature: 0x45534149, id: 5), GetApplicationEventTarget(), 0, &uncertainHotKey)
         let knownStatus = RegisterEventHotKey(model.knownShortcut.code, model.knownShortcut.modifiers,
             EventHotKeyID(signature: 0x45534149, id: 6), GetApplicationEventTarget(), 0, &knownHotKey)
-        if [nextStatus, previousStatus, meaningStatus, forgotStatus, uncertainStatus, knownStatus].contains(where: { $0 != noErr }) {
+        let attempts = [
+            ("下一词 \(model.nextShortcut.displayLabel)", nextStatus),
+            ("上一词 \(model.previousShortcut.displayLabel)", previousStatus),
+            ("显示中文 \(model.meaningShortcut.displayLabel)", meaningStatus),
+            ("忘了 \(model.forgotShortcut.displayLabel)", forgotStatus),
+            ("模糊 \(model.uncertainShortcut.displayLabel)", uncertainStatus),
+            ("认识 \(model.knownShortcut.displayLabel)", knownStatus)
+        ]
+        let failed = attempts.filter { $0.1 != noErr }.map(\.0)
+        if !failed.isEmpty {
             if let nextHotKey { UnregisterEventHotKey(nextHotKey); self.nextHotKey = nil }
             if let previousHotKey { UnregisterEventHotKey(previousHotKey); self.previousHotKey = nil }
             if let meaningHotKey { UnregisterEventHotKey(meaningHotKey); self.meaningHotKey = nil }
             if let forgotHotKey { UnregisterEventHotKey(forgotHotKey); self.forgotHotKey = nil }
             if let uncertainHotKey { UnregisterEventHotKey(uncertainHotKey); self.uncertainHotKey = nil }
             if let knownHotKey { UnregisterEventHotKey(knownHotKey); self.knownHotKey = nil }
+            model.hotKeyMessage = "这些快捷键没能注册，可能被其他应用占用：\(failed.joined(separator: "、"))。请到「设置 → 快捷键」换一个。"
             return false
         }
+        if model.hotKeyMessage.hasPrefix("这些快捷键没能注册") { model.hotKeyMessage = "" }
         return true
     }
 
@@ -2639,7 +3956,8 @@ struct WordPanel: View {
             applyAppearance()
             model.updateSearchQuery("")
             model.page = "study"
-            model.revealCurrent()
+            if model.recallFirst && !model.forceReveal { model.revealed = false }
+            else { model.revealCurrent() }
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             focusPanel()
@@ -2662,6 +3980,42 @@ struct WordPanel: View {
         localPanelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
             if event.type == .keyDown {
+                if self.model.onboardingVisible && self.model.onboardingStep == 2 {
+                    if !event.isARepeat { self.handleOnboardingKey(event) }
+                    return nil
+                }
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    if PanelKeyPolicy.shouldContinueOnReturn(page: self.model.page,
+                        hasCurrentWord: self.model.current != nil,
+                        searchQueryEmpty: self.model.searchQuery.isEmpty,
+                        hasMarkedText: self.fieldEditorHasMarkedText()) {
+                        if self.model.hasDueWords {
+                            self.model.continueReviewing()
+                            return nil
+                        }
+                        if self.model.hasMoreNewWords {
+                            self.model.continueStudying()
+                            return nil
+                        }
+                    }
+                }
+                if let action = PanelKeyPolicy.studyKeyAction(keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags,
+                    textFieldFocused: self.isEditingSearchField() || self.isCapturingHotKey(),
+                    hasMarkedText: self.fieldEditorHasMarkedText()) {
+                    if !event.isARepeat {
+                        switch action {
+                        case .revealMeaning: self.model.revealCurrent()
+                        case .previous: self.model.move(-1)
+                        case .next: self.model.move(1)
+                        case .grade(let quality):
+                            if GradeHotKeyPolicy.shouldApply(hasCurrentWord: self.model.current != nil) {
+                                self.model.grade(quality)
+                            }
+                        }
+                    }
+                    return nil
+                }
                 if event.keyCode == 53 {
                     switch PanelKeyPolicy.escapeAction(hasMarkedText: self.fieldEditorHasMarkedText(),
                         searchFieldFocused: self.isEditingSearchField(),
@@ -2679,7 +4033,7 @@ struct WordPanel: View {
                         return nil
                     }
                 }
-                if ["study", "search"].contains(self.model.page),
+                if !self.model.onboardingVisible, ["study", "search"].contains(self.model.page),
                    event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                    PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: self.fieldEditorHasMarkedText(),
                        textFieldFocused: self.isEditingSearchField()) {
@@ -2724,6 +4078,12 @@ struct WordPanel: View {
         let responder = popover.contentViewController?.view.window?.firstResponder
             ?? NSApp.keyWindow?.firstResponder
         return responder is NSTextView || responder is NSTextField
+    }
+
+    private func isCapturingHotKey() -> Bool {
+        let responder = popover.contentViewController?.view.window?.firstResponder
+            ?? NSApp.keyWindow?.firstResponder
+        return responder is HotKeyCaptureButton
     }
 
     private func stopPanelMonitors() {
@@ -2902,6 +4262,570 @@ private enum StatusItemLayoutTests {
 
 }
 
+@MainActor private enum LearningFlowTests {
+    static func run() -> Bool {
+        guard defaultsAndHotKeys() else { return false }
+        guard ordering() else { return false }
+        guard exportFixture() else { return false }
+        guard queueStability() else { return false }
+        guard changelog() else { return false }
+        guard modelFlow() else { return false }
+        guard extraBatch() else { return false }
+        guard onboardingFlow() else { return false }
+        return true
+    }
+
+    private static func fail(_ message: String) -> Bool {
+        print("ORDER_EXPORT_FAIL \(message)")
+        return false
+    }
+
+    private static func entry(_ word: String, cefr: String = "", meaning: String? = nil) -> WordEntry {
+        WordEntry(w: word, uk: "/\(word)/", us: "/\(word)/",
+            senses: [WordSense(pos: "n.", zh: meaning ?? "\(word)的意思", en: "a \(word)")],
+            ex: [WordExample(en: "This is \(word).", zh: "这是\(word)。")],
+            col: ["\(word) phrase"], fam: [], syn: ["syn\(word)"], ant: [], tip: "提示\(word)",
+            cefr: cefr, topic: "daily", note: "", id: "id-\(word)")
+    }
+
+    private static func suite(_ name: String) -> UserDefaults? {
+        guard let defaults = UserDefaults(suiteName: name) else { return nil }
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    private static func defaultsAndHotKeys() -> Bool {
+        let freshName = "esai-wordbar-fresh-\(UUID().uuidString)"
+        let keptName = "esai-wordbar-kept-\(UUID().uuidString)"
+        guard let fresh = suite(freshName), let kept = suite(keptName) else { return fail("defaults suite") }
+        defer {
+            fresh.removePersistentDomain(forName: freshName)
+            kept.removePersistentDomain(forName: keptName)
+        }
+        guard LearnerDefaults.resolvedDailyGoal(fresh) == 15 else { return fail("daily goal default") }
+        guard LearnerDefaults.resolvedAutoMinutes(fresh) == 30 else { return fail("auto minutes default") }
+        guard LearnerDefaults.resolvedStatusFontSize(fresh) == 14 else { return fail("status font default") }
+        guard LearnerDefaults.resolvedPanelWordFontSize(fresh) == 14 else { return fail("panel font default") }
+        guard LearnerDefaults.resolvedAppearance(fresh) == "system" else { return fail("appearance default") }
+        fresh.set(25.0, forKey: "panelWordFontSize")
+        guard LearnerDefaults.resolvedPanelWordFontSize(fresh) == 14 else { return fail("old panel default should compact") }
+        fresh.set(true, forKey: "compactPanelWordV2Migrated")
+        guard LearnerDefaults.resolvedPanelWordFontSize(fresh) == 25 else { return fail("chosen 25 should stay") }
+        fresh.removeObject(forKey: "panelWordFontSize")
+        fresh.set(false, forKey: "compactPanelWordV2Migrated")
+        let chord = WordHotKey.defaultModifiers
+        let defaults = [WordHotKey.next, .previous, .meaning, .forgot, .uncertain, .known]
+        guard defaults.allSatisfy({ $0.modifiers == chord }), Set(defaults.map(\.code)).count == 6 else { return fail("hotkey chord") }
+        guard WordHotKey.next.displayLabel == "Option + 3（⌥3）",
+              WordHotKey.previous.displayLabel == "Option + 2（⌥2）",
+              WordHotKey.meaning.displayLabel == "Option + 1（⌥1）",
+              WordHotKey.forgot.displayLabel == "Option + Q（⌥Q）",
+              WordHotKey.uncertain.displayLabel == "Option + W（⌥W）",
+              WordHotKey.known.displayLabel == "Option + E（⌥E）" else { return fail("hotkey label \(WordHotKey.next.displayLabel)") }
+        guard WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10").displayLabel == "Option + F10（⌥F10）" else { return fail("option label") }
+        let custom = WordHotKey(code: UInt32(kVK_F10), modifiers: UInt32(optionKey), label: "⌥ F10")
+        guard let data = try? JSONEncoder().encode(custom) else { return fail("encode hotkey") }
+        kept.set(data, forKey: "nextShortcut")
+        kept.set(0, forKey: "autoMinutes")
+        kept.set(20, forKey: "dailyGoal")
+        kept.set(18.0, forKey: "panelWordFontSize")
+        kept.set(true, forKey: "compactPanelWordV2Migrated")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("esai-wordbar-defaults-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: fresh)
+        guard model.dailyGoal == 15, model.autoMinutes == 30, model.panelWordFontSize == 14, model.statusFontSize == 14 else { return fail("fresh model presets") }
+        guard model.nextShortcut == .next, model.previousShortcut == .previous, model.meaningShortcut == .meaning,
+              model.forgotShortcut == .forgot, model.uncertainShortcut == .uncertain, model.knownShortcut == .known else { return fail("fresh hotkeys") }
+        guard fresh.object(forKey: "autoMinutes") == nil, fresh.object(forKey: "dailyGoal") == nil else { return fail("unset keys were written") }
+        let keptModel = WordModel(storage: folder, defaults: kept)
+        guard keptModel.nextShortcut == custom, keptModel.previousShortcut == .previous else { return fail("saved hotkey overwritten") }
+        guard keptModel.autoMinutes == 0, keptModel.dailyGoal == 20, keptModel.panelWordFontSize == 18 else { return fail("saved settings overwritten") }
+        let other = WordHotKey(code: UInt32(kVK_F9), modifiers: UInt32(optionKey), label: "⌥ F9")
+        keptModel.setShortcut(other, action: 2)
+        keptModel.resetShortcut(action: 1)
+        guard keptModel.nextShortcut.matches(.next), keptModel.previousShortcut.matches(other) else { return fail("single hotkey reset") }
+        guard keptModel.shortcutsAreDefault == false else { return fail("other hotkeys were reset too") }
+        var registrations = 0
+        keptModel.onHotKeyChange = { registrations += 1; return true }
+        keptModel.resetShortcuts()
+        guard registrations == 1, keptModel.shortcutsAreDefault else { return fail("reset all did not register") }
+        let expected = WordHotKey.allDefaults
+        for (key, want) in zip(WordHotKey.storageKeys, expected) {
+            guard let data = kept.data(forKey: key),
+                  let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+                  saved.matches(want) else { return fail("reset was not saved \(key)") }
+        }
+        keptModel.onHotKeyChange = { false }
+        keptModel.setShortcut(custom, action: 1)
+        guard keptModel.nextShortcut.matches(custom) == false, keptModel.shortcutsAreDefault else { return fail("rejected hotkey stuck") }
+        keptModel.onHotKeyChange = { true }
+        keptModel.setShortcut(custom, action: 1)
+        guard keptModel.nextShortcut.matches(custom) else { return fail("custom hotkey not kept") }
+        keptModel.onHotKeyChange = { false }
+        keptModel.resetShortcuts()
+        guard keptModel.nextShortcut.matches(custom), keptModel.hotKeyMessage.contains("没能注册") else { return fail("failed reset was not rolled back") }
+        let legacyName = "esai-wordbar-legacy-\(UUID().uuidString)"
+        guard let legacyDefaults = suite(legacyName) else { return fail("legacy defaults") }
+        defer { legacyDefaults.removePersistentDomain(forName: legacyName) }
+        let legacyKeys = [
+            ("nextShortcut", WordHotKey.legacyNext),
+            ("previousShortcut", WordHotKey.legacyPrevious),
+            ("meaningShortcut", WordHotKey.legacyMeaning),
+            ("forgotShortcut", WordHotKey.legacyForgot),
+            ("uncertainShortcut", WordHotKey.legacyUncertain),
+            ("knownShortcut", WordHotKey.legacyKnown)
+        ]
+        for (key, hotkey) in legacyKeys {
+            guard let data = try? JSONEncoder().encode(hotkey) else { return fail("encode legacy") }
+            legacyDefaults.set(data, forKey: key)
+        }
+        legacyDefaults.set(try? JSONEncoder().encode(custom), forKey: "previousShortcut")
+        let migrated = WordModel(storage: folder, defaults: legacyDefaults)
+        guard migrated.nextShortcut.matches(.next),
+              migrated.meaningShortcut.matches(.meaning),
+              migrated.forgotShortcut.matches(.forgot),
+              migrated.uncertainShortcut.matches(.uncertain),
+              migrated.knownShortcut.matches(.known) else { return fail("old defaults were not migrated") }
+        guard migrated.previousShortcut.matches(custom) else { return fail("custom hotkey was migrated") }
+        for (key, want) in zip(["nextShortcut", "meaningShortcut", "forgotShortcut", "uncertainShortcut", "knownShortcut"],
+                               [WordHotKey.next, .meaning, .forgot, .uncertain, .known]) {
+            guard let data = legacyDefaults.data(forKey: key),
+                  let saved = try? JSONDecoder().decode(WordHotKey.self, from: data),
+                  saved.matches(want) else { return fail("migrated hotkey was not saved \(key)") }
+        }
+        guard let keptPrevious = legacyDefaults.data(forKey: "previousShortcut"),
+              let savedPrevious = try? JSONDecoder().decode(WordHotKey.self, from: keptPrevious),
+              savedPrevious.matches(custom) else { return fail("custom hotkey was overwritten") }
+        guard PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(0),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_W), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(1),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_E), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .grade(2),
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_1), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .revealMeaning,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_2), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .previous,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_3), modifierFlags: [], textFieldFocused: false, hasMarkedText: false) == .next,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [.option], textFieldFocused: false, hasMarkedText: false) == nil,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_Q), modifierFlags: [], textFieldFocused: true, hasMarkedText: false) == nil,
+              PanelKeyPolicy.studyKeyAction(keyCode: UInt16(kVK_ANSI_E), modifierFlags: [], textFieldFocused: false, hasMarkedText: true) == nil
+        else { return fail("panel study keys") }
+        return true
+    }
+
+    private static func ordering() -> Bool {
+        let alphaWords = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract"].map { entry($0) }
+        guard NewWordOrder.isEffectivelyAlphabetical(alphaWords) else { return fail("A–Z list not detected") }
+        guard NewWordOrder.defaultMode(for: alphaWords) == .shuffle else { return fail("A–Z list should shuffle") }
+        let tooShort = Array(alphaWords.prefix(7))
+        guard NewWordOrder.isEffectivelyAlphabetical(tooShort) == false else { return fail("short list should stay in source order") }
+        let longAlpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        var almost = longAlpha
+        almost.swapAt(8, 9)
+        guard NewWordOrder.isEffectivelyAlphabetical(almost) else { return fail("one inversion should still count as alphabetical") }
+        let curated = ["zebra", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht"].map { entry($0) }
+        guard NewWordOrder.isEffectivelyAlphabetical(curated) == false else { return fail("curated list looked alphabetical") }
+        guard NewWordOrder.defaultMode(for: curated) == .source else { return fail("curated list should keep source order") }
+        guard NewWordOrder.sequence(curated, bookID: "curated", mode: .source).map(\.id) == curated.map(\.id) else { return fail("source mode reordered") }
+        let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        let ordered = NewWordOrder.ordered(alpha, bookID: "popular.cet4")
+        guard ordered.map(\.w) != alpha.map(\.w) else { return fail("still alphabetical") }
+        guard ordered.map(\.w).sorted() == alpha.map(\.w) else { return fail("order dropped a word") }
+        guard NewWordOrder.ordered(alpha.reversed(), bookID: "popular.cet4").map(\.id) == ordered.map(\.id) else { return fail("order depends on input position") }
+        guard NewWordOrder.ordered(alpha, bookID: "popular.cet4").map(\.id) == ordered.map(\.id) else { return fail("order is unstable") }
+        let removed = NewWordOrder.ordered(alpha.filter { $0.id != alpha[0].id }, bookID: "popular.cet4").map(\.id)
+        guard removed == ordered.filter({ $0.id != alpha[0].id }).map(\.id) else { return fail("learning a word reshuffles the rest") }
+        let easy = NewWordOrder.SortKey(slice: 3, level: 1, hash: 90, id: "easy")
+        let hard = NewWordOrder.SortKey(slice: 3, level: 4, hash: 1, id: "hard")
+        let earlier = NewWordOrder.SortKey(slice: 1, level: 5, hash: 1, id: "early")
+        guard easy < hard, earlier < easy else { return fail("level key") }
+        let mixed = (0..<800).map { index -> WordEntry in
+            entry("mix\(index)", cefr: ["B1", "B2", "C1"][index % 3])
+        }
+        let mixedOrder = NewWordOrder.ordered(mixed, bookID: "mix")
+        let grouped = Dictionary(grouping: mixedOrder) { NewWordOrder.sortKey(bookID: "mix", word: $0).slice }
+        var mixedSlices = 0
+        for group in grouped.values {
+            let levels = group.map { NewWordOrder.cefrRank($0.cefr) }
+            if levels != levels.sorted() { return fail("slice ignored level") }
+            if Set(levels).count >= 2 { mixedSlices += 1 }
+        }
+        guard mixedSlices >= 1 else { return fail("levels never shared a slice") }
+        guard NewWordOrder.ordered(Array(mixed.prefix(12)), bookID: "one").map(\.id)
+            != NewWordOrder.ordered(Array(mixed.prefix(12)), bookID: "two").map(\.id) else { return fail("book id ignored") }
+        guard LearningExport.levelRange(of: mixed) == "B1–C1" else { return fail("level range \(LearningExport.levelRange(of: mixed))") }
+        let gapped = [entry("a", cefr: "A2"), entry("b", cefr: "B1"), entry("c", cefr: "C1")]
+        guard LearningExport.levelRange(of: gapped) == "A2、B1、C1" else { return fail("gapped levels") }
+        guard LearningExport.isWeak(grades: [2], interval: 6) == false else { return fail("known marked weak") }
+        guard LearningExport.isWeak(grades: [], interval: 0) else { return fail("forgot not weak") }
+        guard LearningExport.isWeak(grades: [0, 0, 2], interval: 3) else { return fail("repeated forgot not weak") }
+        guard LearningExport.priority(grades: [0, 0], interval: 0, seen: 4) > LearningExport.priority(grades: [1], interval: 1, seen: 1) else { return fail("priority") }
+        return true
+    }
+
+    private static func exportFixture() -> Bool {
+        let now = Date(timeIntervalSince1970: 1_764_000_000)
+        let review = ReviewState(interval: 0, due: now.addingTimeInterval(600), seen: 2, last: now, grades: [2, 0])
+        let word = entry("harbour", cefr: "B1", meaning: "港口")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let today = calendar.startOfDay(for: now)
+        guard let yesterday = calendar.date(byAdding: .day, value: -1, to: today),
+              let twoAgo = calendar.date(byAdding: .day, value: -2, to: today),
+              let fourAgo = calendar.date(byAdding: .day, value: -4, to: today) else { return fail("calendar") }
+        guard LearningExport.streak(reviewDates: [today, yesterday, twoAgo, fourAgo], now: now, calendar: calendar) == 3 else { return fail("streak") }
+        guard LearningExport.streak(reviewDates: [yesterday, twoAgo], now: now, calendar: calendar) == 2 else { return fail("streak without today") }
+        guard LearningExport.streak(reviewDates: [fourAgo], now: now, calendar: calendar) == 0 else { return fail("broken streak") }
+        guard LearningExport.filename(on: now).hasPrefix("esai单词-学习记录-"),
+              LearningExport.filename(on: now).hasSuffix(".md") else { return fail("filename") }
+        let learned = LearningExport.item(word: word, review: review)
+        let upcoming = LearningExport.item(word: entry("later", cefr: "B2", meaning: "稍后"), review: nil)
+        let document = LearningExport.Document(
+            book: "雅思核心", bookID: "core", generatedAt: now, levelRange: "B1–C1",
+            stats: LearningExport.Stats(bookCount: 20, learned: 1, known: 0, fuzzy: 0, forgot: 1,
+                learnedToday: 1, dailyGoal: 15, reviewedToday: 1, dueNow: 0, scheduledLater: 1, streakDays: 3),
+            recent: [learned], weak: [learned], dueNow: [], upcoming: [upcoming],
+            recentOmitted: 0, weakOmitted: 0, dueOmitted: 0)
+        let markdown = LearningExport.markdown(document)
+        let required = ["给 AI 的说明", "抽查测验", "阅读理解", "完形填空", "造句批改", "间隔复习", "搭配与同义", "中文讲解",
+            "harbour", "/harbour/", "港口", "认识 → 忘了", "日常生活", "later", "还没有", "连续学习：3 天", "```json"]
+        for phrase in required where !markdown.contains(phrase) {
+            return fail("missing \(phrase)")
+        }
+        guard let body = jsonObject(in: markdown) else { return fail("json") }
+        guard (body["book"] as? String) == "雅思核心" else { return fail("json book") }
+        guard let recent = body["recent"] as? [[String: Any]], recent.first?["word"] as? String == "harbour" else { return fail("json word") }
+        guard let grades = recent.first?["grades"] as? [String], grades == ["认识", "忘了"] else { return fail("json grades") }
+        let legacy = #"{"interval":6,"due":700000000,"seen":3,"last":700000000}"#
+        guard let decoded = try? JSONDecoder().decode(ReviewState.self, from: Data(legacy.utf8)),
+              decoded.grades.isEmpty, decoded.interval == 6, decoded.seen == 3 else { return fail("legacy review") }
+        guard ReviewState.inferredGrade(interval: 6) == 2, ReviewState.inferredGrade(interval: 1) == 1,
+              ReviewState.inferredGrade(interval: 0) == 0 else { return fail("inferred grade") }
+        return true
+    }
+
+    private static func queueStability() -> Bool {
+        let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        let curated = ["zebra", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht", "kite", "nest",
+            "wolf", "igloo", "panda", "umbrella", "xylophone", "frog"].map { entry($0, cefr: "B1") }
+        let name = "esai-wordbar-order-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("order defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("esai-wordbar-order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let books = [
+                CustomBook(id: "alpha.cet", title: "字母表", words: alpha),
+                CustomBook(id: "curated.level", title: "自定级别", words: curated)
+            ]
+            try JSONEncoder().encode(books).write(to: folder.appendingPathComponent("custom-books.json"))
+        } catch {
+            return fail("write books \(error)")
+        }
+        let model = WordModel(storage: folder, defaults: defaults)
+        model.selectBook("curated.level", persistSelection: false)
+        guard model.orderMode(for: "curated.level") == .source else { return fail("curated book shuffled by default") }
+        guard model.queue.map(\.id) == Array(curated.prefix(model.dailyGoal)).map(\.id) else { return fail("curated queue left source order") }
+        let curatedHead = model.current?.id
+        model.refreshDay()
+        guard model.current?.id == curatedHead else { return fail("source order changed across rebuildQueue") }
+
+        model.selectBook("alpha.cet", persistSelection: false)
+        guard model.orderMode(for: "alpha.cet") == .shuffle else { return fail("alphabetical book kept source order") }
+        let shuffled = NewWordOrder.sequence(alpha, bookID: "alpha.cet", mode: .shuffle)
+        guard model.queue.map(\.id) == Array(shuffled.prefix(model.dailyGoal)).map(\.id) else { return fail("shuffle queue mismatch") }
+        guard model.queue.map(\.id) != Array(alpha.prefix(model.dailyGoal)).map(\.id) else { return fail("alphabetical queue was not shuffled") }
+        guard model.queue.count >= 2, let first = model.current?.id, let second = model.queue.dropFirst().first?.id else { return fail("shuffle queue too short") }
+        model.refreshDay()
+        model.refreshDay()
+        guard model.current?.id == first, model.queue.dropFirst().first?.id == second else { return fail("shuffled next word changed across rebuildQueue") }
+        model.grade(2)
+        guard model.review(forWordID: first)?.seen == 1 else { return fail("grade did not save") }
+        guard model.current?.id == second else { return fail("grading reshuffled which new word comes next") }
+        model.refreshDay()
+        guard model.current?.id == second else { return fail("next new word changed after another rebuildQueue") }
+        model.setOrderMode(.source, for: "alpha.cet")
+        guard model.orderMode(for: "alpha.cet") == .source else { return fail("mode did not switch") }
+        guard model.review(forWordID: first)?.seen == 1 else { return fail("switching order dropped review progress") }
+        guard model.queue.contains(where: { $0.id == first }) == false else { return fail("graded word returned as new") }
+        let sourceRest = alpha.filter { $0.id != first }
+        guard model.queue.map(\.id) == Array(sourceRest.prefix(model.dailyGoal - 1)).map(\.id) else { return fail("source mode ignored the book order") }
+        model.refreshDay()
+        guard model.current?.id == sourceRest.first?.id else { return fail("source order unstable after the switch") }
+        return true
+    }
+
+    private static func changelog() -> Bool {
+        guard let bundled = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
+              let text = try? String(contentsOf: bundled, encoding: .utf8) else { return fail("changelog missing") }
+        let releases = ReleaseNotes.parse(text)
+        guard releases.first?.version == "1.0.0" else { return fail("changelog newest") }
+        guard releases.contains(where: { $0.version == "0.9.9" }),
+              releases.contains(where: { $0.version == "0.9.8" }),
+              releases.contains(where: { $0.version == "0.9.7" }),
+              releases.contains(where: { $0.version == "0.9.6" }),
+              releases.contains(where: { $0.version == "0.9.5" }),
+              releases.contains(where: { $0.version == "0.8.0" }),
+              releases.contains(where: { $0.version == "0.1.1" }) else { return fail("changelog history") }
+        let versions = releases.map { $0.version.split(separator: ".").compactMap { Int($0) } }
+        for pair in zip(versions, versions.dropFirst()) where pair.0.lexicographicallyPrecedes(pair.1) {
+            return fail("changelog not newest first")
+        }
+        let current = releases[0].lines.joined()
+        guard current.contains("引导"), current.contains("继续背") else { return fail("1.0.0 notes") }
+        let notes099 = releases.first { $0.version == "0.9.9" }?.lines.joined() ?? ""
+        guard notes099.contains("Option"), notes099.contains("Q") else { return fail("0.9.9 notes") }
+        let notes098 = releases.first { $0.version == "0.9.8" }?.lines.joined() ?? ""
+        guard notes098.contains("恢复默认") else { return fail("0.9.8 notes") }
+        let notes097 = releases.first { $0.version == "0.9.7" }?.lines.joined() ?? ""
+        guard notes097.contains("继续背") else { return fail("0.9.7 notes") }
+        let previous = releases.first { $0.version == "0.9.6" }?.lines.joined() ?? ""
+        guard previous.contains("打乱"), previous.contains("导出"), previous.contains("更新日志"),
+              previous.contains("Control") else { return fail("0.9.6 notes") }
+        guard ReleaseNotes.shouldPrompt(current: "1.0.0", seen: nil, releases: releases),
+              ReleaseNotes.shouldPrompt(current: "1.0.0", seen: "0.9.9", releases: releases),
+              ReleaseNotes.shouldPrompt(current: "1.0.0", seen: "1.0.0", releases: releases) == false,
+              ReleaseNotes.shouldPrompt(current: "0.0.1", seen: nil, releases: releases) == false else { return fail("whats new prompt") }
+        let name = "esai-wordbar-notes-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("notes defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: defaults)
+        guard model.appVersion == "1.0.0", model.showWhatsNew, model.whatsNewLines.contains(where: { $0.contains("引导") }) else { return fail("first launch prompt") }
+        model.dismissWhatsNew()
+        guard model.showWhatsNew == false, defaults.string(forKey: "seenChangelogVersion") == "1.0.0" else { return fail("dismiss prompt") }
+        let again = WordModel(storage: folder, defaults: defaults)
+        guard again.showWhatsNew == false else { return fail("prompt shown twice") }
+        return true
+    }
+
+    private static func jsonObject(in markdown: String) -> [String: Any]? {
+        guard let start = markdown.range(of: "```json\n") else { return nil }
+        let rest = markdown[start.upperBound...]
+        guard let end = rest.range(of: "\n```") else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(rest[..<end.lowerBound].utf8)) as? [String: Any]
+    }
+
+    private static func modelFlow() -> Bool {
+        let name = "esai-wordbar-flow-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("flow defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("esai-wordbar-flow-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: defaults)
+        guard model.atlasCount == 7298 else { return fail("atlas") }
+        model.selectBook("core", persistSelection: false)
+        let book = model.words(for: "core")
+        let ordered = NewWordOrder.ordered(book, bookID: "core")
+        guard NewWordOrder.isEffectivelyAlphabetical(book) == false else { return fail("core looked alphabetical") }
+        guard model.orderMode(for: "core") == .source else { return fail("core should keep source order") }
+        guard model.queue.map(\.id) == Array(book.prefix(model.dailyGoal)).map(\.id) else { return fail("core queue is not source order") }
+        let firstNew = model.current?.id
+        model.refreshDay()
+        guard model.current?.id == firstNew,
+              model.queue.map(\.id) == Array(book.prefix(model.dailyGoal)).map(\.id) else { return fail("rebuild reshuffled the next new word") }
+        let alphabetical = book.sorted { $0.w.localizedCaseInsensitiveCompare($1.w) == .orderedAscending }
+        guard model.queue.map(\.id) != Array(alphabetical.prefix(model.dailyGoal)).map(\.id) else { return fail("queue is alphabetical") }
+        let letters = Set(model.queue.prefix(10).compactMap { $0.w.lowercased().first })
+        guard letters.count >= 2 else { return fail("first words share one letter \(letters)") }
+        guard LearningExport.levelRange(of: book) == "B1–C1" else { return fail("core levels") }
+        let dropped = book[0]
+        let without = NewWordOrder.ordered(book.filter { $0.id != dropped.id }, bookID: "core").map(\.id)
+        guard without == ordered.filter({ $0.id != dropped.id }).map(\.id) else { return fail("core order reshuffles") }
+        guard let current = model.current else { return fail("no current") }
+        model.grade(2)
+        guard model.review(forWordID: current.id)?.grades == [2], model.review(forWordID: current.id)?.interval == 3 else { return fail("known grade") }
+        guard model.queue.contains(where: { $0.id == current.id }) == false else { return fail("known word stayed in the new queue") }
+        let remaining = book.filter { $0.id != current.id }
+        guard model.current?.id == remaining.first?.id else { return fail("grading reshuffled the next new word") }
+        guard model.queue.map(\.id) == Array(remaining.prefix(model.dailyGoal - 1)).map(\.id) else { return fail("queue after a known grade") }
+        model.refreshDay()
+        guard model.current?.id == remaining.first?.id else { return fail("next new word changed across rebuildQueue") }
+        let reloaded = WordModel(storage: folder, defaults: defaults)
+        guard reloaded.review(forWordID: current.id)?.grades == [2], reloaded.review(forWordID: current.id)?.seen == 1 else { return fail("progress not reloaded") }
+        guard reloaded.queue.contains(where: { $0.id == current.id }) == false else { return fail("reloaded queue repeated a learned word") }
+        let remembered = ordered[40]
+        let past = Date().addingTimeInterval(-86400 * 2)
+        let due = Date().addingTimeInterval(-3600)
+        let legacy = ReviewState(interval: 6, due: due, seen: 3, last: past, grades: [])
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let payload = try JSONEncoder().encode([remembered.id: legacy])
+            var text = String(data: payload, encoding: .utf8) ?? ""
+            guard text.contains("\"grades\"") else { return fail("legacy payload has no grades field") }
+            text = text.replacingOccurrences(of: ",\"grades\":[]", with: "")
+                .replacingOccurrences(of: "\"grades\":[],", with: "")
+            guard !text.contains("\"grades\"") else { return fail("legacy grades field remained \(text)") }
+            try Data(text.utf8).write(to: folder.appendingPathComponent("reviews.json"))
+        } catch {
+            return fail("write legacy \(error)")
+        }
+        let legacyModel = WordModel(storage: folder, defaults: defaults)
+        legacyModel.selectBook("core", persistSelection: false)
+        guard legacyModel.review(forWordID: remembered.id)?.grades.isEmpty == true else { return fail("legacy grades") }
+        guard legacyModel.current?.id == remembered.id else { return fail("due word was not next") }
+        legacyModel.grade(1)
+        guard legacyModel.review(forWordID: remembered.id)?.grades == [2, 1] else { return fail("inferred history \(legacyModel.review(forWordID: remembered.id)?.grades ?? [])") }
+        let markdown = legacyModel.learningExportMarkdown()
+        let needed = ["给 AI 的说明", "抽查测验", "完形填空", "造句批改", "### \(remembered.w)", "认识 → 模糊"]
+        for phrase in needed where !markdown.contains(phrase) { return fail("model export missing \(phrase)") }
+        guard jsonObject(in: markdown) != nil else { return fail("model export json") }
+        return true
+    }
+
+    private static func extraBatch() -> Bool {
+        let sourceWords = ["zeta", "moon", "apple", "quilt", "tiger", "violin", "orange", "yacht", "kite", "nest", "wolf", "igloo"].map { entry($0, cefr: "B1") }
+        let alpha = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "abundant", "academy",
+            "accent", "accept", "access", "accident", "account", "accuse", "achieve", "acid", "acquire", "action"].map { entry($0) }
+        let name = "esai-wordbar-extra-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("extra defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let books = [
+                CustomBook(id: "goal.source", title: "顺序", words: sourceWords),
+                CustomBook(id: "goal.alpha", title: "字母", words: alpha)
+            ]
+            try JSONEncoder().encode(books).write(to: folder.appendingPathComponent("custom-books.json"))
+        } catch {
+            return fail("extra books \(error)")
+        }
+        let model = WordModel(storage: folder, defaults: defaults)
+        model.dailyGoal = 4
+        model.selectBook("goal.source", persistSelection: false)
+        guard model.orderMode(for: "goal.source") == .source else { return fail("extra book shuffled") }
+        guard model.queue.map(\.id) == Array(sourceWords.prefix(4)).map(\.id) else { return fail("extra initial queue") }
+        for index in 0..<4 {
+            guard model.current?.id == sourceWords[index].id else { return fail("extra graded out of order") }
+            model.grade(2)
+        }
+        guard model.current == nil, model.learnedToday == 4, model.hasMoreNewWords, model.hasDueWords == false else { return fail("goal did not finish") }
+        guard model.nextNewBatchCount == 4 else { return fail("batch size") }
+        model.move(1)
+        model.move(-1)
+        guard model.current == nil else { return fail("idle advance pulled a word") }
+        let saved = sourceWords[0].id
+        guard model.review(forWordID: saved)?.grades == [2], model.review(forWordID: saved)?.seen == 1 else { return fail("goal progress missing") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (4..<8).map({ sourceWords[$0].id }) else { return fail("first extra batch") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (4..<8).map({ sourceWords[$0].id }) else { return fail("repeat continue grew the batch") }
+        guard let started = model.current?.id else { return fail("extra batch had no word") }
+        model.grade(1)
+        guard model.review(forWordID: started)?.grades == [1], model.review(forWordID: started)?.seen == 1 else { return fail("extra word was not scheduled") }
+        guard model.queue.contains(where: { $0.id == started }) == false else { return fail("started extra word stayed new") }
+        guard model.current?.id == sourceWords[5].id else { return fail("extra batch reshuffled") }
+        model.refreshDay()
+        guard model.current?.id == sourceWords[5].id else { return fail("refresh dropped the extra batch") }
+        guard model.review(forWordID: saved)?.grades == [2] else { return fail("continue cleared old progress") }
+        while model.current != nil { model.grade(2) }
+        guard model.current == nil, model.learnedToday == 8 else { return fail("second goal not finished \(model.learnedToday)") }
+        model.continueStudying()
+        guard model.queue.map(\.id) == (8..<12).map({ sourceWords[$0].id }) else { return fail("second extra batch") }
+        model.selectBook("goal.alpha", persistSelection: false)
+        guard model.orderMode(for: "goal.alpha") == .shuffle else { return fail("alpha book did not shuffle") }
+        let shuffled = NewWordOrder.sequence(alpha, bookID: "goal.alpha", mode: .shuffle)
+        guard model.queue.map(\.id) == Array(shuffled.prefix(4)).map(\.id) else { return fail("other book inherited the extra batch") }
+        model.selectBook("goal.source", persistSelection: false)
+        guard model.queue.map(\.id) == (8..<12).map({ sourceWords[$0].id }) else { return fail("book switch dropped the extra batch") }
+        guard model.review(forWordID: saved)?.seen == 1 else { return fail("book switch dropped progress") }
+
+        var payload: [String: ReviewState] = [:]
+        for word in sourceWords {
+            if let review = model.review(forWordID: word.id) { payload[word.id] = review }
+        }
+        payload[sourceWords[11].id] = ReviewState(interval: 1, due: Date().addingTimeInterval(-60), seen: 4, last: Date().addingTimeInterval(-86400), grades: [1])
+        do {
+            try JSONEncoder().encode(payload).write(to: folder.appendingPathComponent("reviews.json"))
+        } catch {
+            return fail("write due \(error)")
+        }
+        let reloaded = WordModel(storage: folder, defaults: defaults)
+        reloaded.dailyGoal = 4
+        reloaded.selectBook("goal.source", persistSelection: false)
+        guard reloaded.current?.id == sourceWords[11].id else { return fail("due card hidden after the goal") }
+        guard reloaded.review(forWordID: saved)?.grades == [2] else { return fail("reload lost progress") }
+        reloaded.grade(2)
+        guard reloaded.review(forWordID: sourceWords[11].id)?.grades == [1, 2] else { return fail("due review was not scheduled") }
+        guard reloaded.current == nil else { return fail("due review opened another new batch by itself") }
+        reloaded.continueStudying()
+        guard reloaded.queue.map(\.id) == (8..<11).map({ sourceWords[$0].id }) else { return fail("continue after a due card \(reloaded.queue.map(\.w))") }
+        guard reloaded.review(forWordID: saved)?.grades == [2] else { return fail("continue after reload cleared progress") }
+        return true
+    }
+
+    private static func onboardingFlow() -> Bool {
+        var hidden = PracticeDrill()
+        guard hidden.apply(.wrong) == false, hidden.hint == "按这个", hidden.pulseReveal else { return fail("practice hint") }
+        guard hidden.apply(.grade) == false, hidden.revealed, hidden.finished == false else { return fail("grade before reveal") }
+        guard hidden.apply(.wrong) == false, hidden.hint == "按彩色键", hidden.pulseGrades else { return fail("grade hint") }
+        guard hidden.apply(.grade) else { return fail("grade should finish") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: true, dismissed: []) == .hotkey else { return fail("tip priority") }
+        guard CoachTips.pick(goalDone: true, learned: 3, hotkeyFailed: false, dismissed: []) == .goal else { return fail("goal tip") }
+        guard CoachTips.pick(goalDone: false, learned: 20, hotkeyFailed: false, dismissed: []) == .export else { return fail("export tip") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: false, dismissed: ["goal"]) == .export else { return fail("next tip") }
+        guard CoachTips.pick(goalDone: true, learned: 20, hotkeyFailed: false, dismissed: ["goal", "export"]) == nil else { return fail("tips stay dismissed") }
+        guard OnboardingBanner.current(showWhatsNew: true, tip: .goal) == .whatsNew else { return fail("banner slot") }
+        guard OnboardingBanner.current(showWhatsNew: false, tip: .goal) == .tip(.goal) else { return fail("tip banner") }
+
+        let name = "esai-wordbar-onboarding-\(UUID().uuidString)"
+        guard let defaults = suite(name) else { return fail("onboarding defaults") }
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = WordModel(storage: folder, defaults: defaults)
+        guard model.recallFirst else { return fail("recall first default") }
+        guard model.shouldShowOnboarding else { return fail("onboarding should show") }
+        guard let wordID = model.current?.id else { return fail("no practice word") }
+        let learned = model.learnedToday
+        model.practice(.reveal)
+        model.practice(.grade)
+        guard model.onboardingStep == 3, model.drill.finished else { return fail("practice did not finish") }
+        guard model.review(forWordID: wordID) == nil, model.learnedToday == learned else { return fail("practice was recorded") }
+        model.finishOnboarding()
+        guard model.shouldShowOnboarding == false else { return fail("onboarding shown twice") }
+        model.replayOnboarding()
+        guard model.onboardingVisible, model.shouldShowOnboarding == false else { return fail("replay reset the flag") }
+        model.practice(.grade)
+        model.practice(.grade)
+        guard model.review(forWordID: wordID) == nil, model.learnedToday == learned else { return fail("replay graded") }
+        let again = WordModel(storage: folder, defaults: defaults)
+        guard again.shouldShowOnboarding == false else { return fail("onboarding flag not saved") }
+
+        let words = ["one", "two", "three"].map { entry($0, cefr: "B1") }
+        let tipName = "esai-wordbar-tips-\(UUID().uuidString)"
+        guard let tipDefaults = suite(tipName) else { return fail("tip defaults") }
+        defer { tipDefaults.removePersistentDomain(forName: tipName) }
+        let tipFolder = FileManager.default.temporaryDirectory.appendingPathComponent(tipName, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tipFolder) }
+        do {
+            try FileManager.default.createDirectory(at: tipFolder, withIntermediateDirectories: true)
+            try JSONEncoder().encode([CustomBook(id: "tip.book", title: "提示", words: words)])
+                .write(to: tipFolder.appendingPathComponent("custom-books.json"))
+        } catch { return fail("tip books \(error)") }
+        let tips = WordModel(storage: tipFolder, defaults: tipDefaults)
+        tips.dismissWhatsNew()
+        tips.dailyGoal = 1
+        tips.selectBook("tip.book")
+        tips.grade(2)
+        guard tips.coachTip == .goal else { return fail("goal tip missing \(tips.learnedToday)") }
+        tips.dismissCoachTip()
+        guard tips.coachTip == nil else { return fail("goal tip stayed") }
+        let tipsAgain = WordModel(storage: tipFolder, defaults: tipDefaults)
+        tipsAgain.dismissWhatsNew()
+        tipsAgain.selectBook("tip.book", persistSelection: false)
+        guard tipsAgain.coachTip == nil else { return fail("goal tip returned") }
+        tipsAgain.hotKeyMessage = "这些快捷键没能注册：下一词 Option + 3（⌥3）。"
+        guard tipsAgain.coachTip == .hotkey else { return fail("hotkey tip") }
+        tipsAgain.dismissCoachTip()
+        guard tipsAgain.coachTip == nil else { return fail("hotkey tip stayed") }
+        return true
+    }
+}
+
 @main struct WordbarApp {
     static func main() {
         if CommandLine.arguments.contains("--dictionary-check") {
@@ -2928,7 +4852,12 @@ private enum StatusItemLayoutTests {
                   PanelKeyPolicy.escapeAction(hasMarkedText: false, searchFieldFocused: false, queryIsEmpty: true) == .closePanel,
                   PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: true, textFieldFocused: false) == false,
                   PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: true) == false,
-                  PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: false) == true else {
+                  PanelKeyPolicy.shouldHijackTypedCharacter(hasMarkedText: false, textFieldFocused: false) == true,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: false),
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: true, searchQueryEmpty: true, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: false, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "search", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: false) == false,
+                  PanelKeyPolicy.shouldContinueOnReturn(page: "study", hasCurrentWord: false, searchQueryEmpty: true, hasMarkedText: true) == false else {
                 print("KEY_POLICY_FAIL"); exit(1)
             }
             guard SearchBarMetrics.textLeadingInset >= 28,
@@ -2952,7 +4881,8 @@ private enum StatusItemLayoutTests {
             }
             guard StatusItemLayoutTests.run() else { print("STATUS_FIT_FAIL"); exit(1) }
             guard GradeHotKeyTests.run() else { print("GRADE_HOTKEY_FAIL"); exit(1) }
-            print("SELF_TEST_OK search-nav key-policy metrics query-routing status-fit grade-hotkey")
+            guard LearningFlowTests.run() else { exit(1) }
+            print("SELF_TEST_OK search-nav key-policy metrics query-routing status-fit grade-hotkey order-export extra-batch")
             return
         }
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--download-check") }) {
