@@ -2562,6 +2562,7 @@ private struct OnboardingView: View {
         .padding(22)
         .frame(width: 420, height: 540, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
+        .tint(accent)
     }
 
     private var title: String {
